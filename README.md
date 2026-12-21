@@ -1,0 +1,41 @@
+# ehls_nerves
+
+[Elixir HLS](https://github.com/elixir-hls/elixir-hls)'s runtime for Nerves: an application on a Linux SoC with an FPGA
+loads the circuits written in Elixir and uses them from the BEAM. A board's package builds the circuits for it
+([ehls_kr260](https://github.com/elixir-hls/ehls_kr260): the AMD KR260); an application depends on that one.
+
+## Use
+
+```elixir
+# config/config.exs
+config :elixir_hls, soc: EHLS.SoC.LiteX, runtime: EHLS.Runtime.Nerves
+```
+
+```elixir
+# the application's supervisor: the FPGA first, what uses it after it
+children = [{EHLS.Nerves.FPGA, otp_app: :my_app}, MyApp.Worker]
+Supervisor.start_link(children, strategy: :rest_for_one)
+```
+
+`EHLS.Nerves.FPGA` takes the build's files from the application's `priv/ehls`, has Linux load the bitstream with a device
+tree overlay, and checks that the FPGA holds the design of that build. From then on instances, `EHLS.GPIO` and the block
+packages' functions work as on any runtime of Elixir HLS, from any process. Before that, and after it has stopped, they
+raise `:fpga_not_loaded`.
+
+The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` and a writable `/lib/firmware`.
+
+## What works
+
+| | |
+|---|---|
+| instances: `:start`, `:stop`, state read by name, memories of a state | yes |
+| instances of levels, `EHLS.GPIO`, block packages' registers and memories | yes |
+| one element at a time to an instance's input | yes |
+| binaries to and from an instance (DMA) | not yet: an output stops the build, a binary to an input raises |
+| events (`EHLS.PubSub`) | not yet: stops the build |
+| `use EHLS, on: :nif` | not yet |
+
+## Tests
+
+`mix test` runs on the host: the NIF against a model of the SoC's registers (`c_src/model.h`), several processes at once.
+`ELIXIR_HLS=<directory>` takes elixir-hls from a working copy.
