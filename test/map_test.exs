@@ -1,0 +1,72 @@
+defmodule EHLS.Nerves.MapTest do
+  use ExUnit.Case, async: true
+  alias EHLS.Nerves.Map
+
+  @base 0xA0000000
+  @csr %{
+    "csr_bases" => %{"ctrl" => @base, "identifier_mem" => @base + 0x800, "hwstream" => @base + 0x1000},
+    "csr_registers" => %{
+      "hwstream_pipe_enable" => %{"addr" => @base + 0x1000},
+      "hwstream_peek_value" => %{"addr" => @base + 0x1010},
+      "leds_on" => %{"addr" => @base + 0x1800},
+      "leds_off" => %{"addr" => @base + 0x1804}
+    },
+    "constants" => %{
+      "config_identifier" => "x",
+      "config_clock_frequency" => 1_333_333_008,
+      "hwstream_pipelines" => 2,
+      "hwstream_peek_stages" => 3
+    },
+    "memories" => %{
+      "sram" => %{"base" => 0, "size" => 8192},
+      "qspi" => %{"base" => 0xC0000000, "size" => 0x4000000},
+      "leds_mem" => %{"base" => @base + 0x20000, "size" => 0x1800}
+    }
+  }
+  @packages [
+    %{
+      "gateware" => "leds",
+      "registers" => [%{"name" => "off", "index" => 1}, %{"name" => "on", "index" => 0}],
+      "memories" => [%{"name" => "m", "index" => 0, "offset" => 0x1000, "bytes" => 2048, "mode" => "w"}]
+    }
+  ]
+
+  test "offsets in the window, in the numbers' order" do
+    m = Map.build(@csr, @packages, @base, 100_000_000)
+    assert m.regs == [0x1800, 0x1804]
+    assert m.mems == [{0x21000, 2048, true}]
+    assert m.size == 0x22000
+
+    assert Enum.zip(Map.csrs(), m.csrs) |> Enum.filter(&elem(&1, 1)) == [
+             {"pipe_enable", 0x1000},
+             {"peek_value", 0x1010}
+           ]
+
+    assert {m.pipelines, m.peek_stages, m.identifier_at, m.sys_clk_hz} == {2, 3, 0x800, 100_000_000}
+  end
+
+  test "a SoC of other circuits is refused" do
+    assert_raise ArgumentError, ~r/no register leds_o/, fn ->
+      Map.build(put_in(@csr["csr_registers"], %{}), @packages, @base, 100_000_000)
+    end
+
+    assert_raise ArgumentError, ~r/no memory leds_mem/, fn ->
+      Map.build(put_in(@csr["memories"], %{}), @packages, @base, 100_000_000)
+    end
+  end
+
+  test "a memory the window does not reach is refused" do
+    csr = put_in(@csr["memories"]["leds_mem"]["base"], 0x80000000)
+    assert_raise ArgumentError, ~r/leds_mem at 0x80000000/, fn -> Map.build(csr, @packages, @base, 100_000_000) end
+  end
+
+  @tag :tmp_dir
+  test "written and read back", %{tmp_dir: dir} do
+    m = Map.build(@csr, @packages, @base, 100_000_000)
+    path = Path.join(dir, "ehls_map.etf")
+    Map.write!(m, path)
+    assert Map.read!(path) == m
+    File.write!(path, :erlang.term_to_binary({:ehls_map, 0, %{}}))
+    assert_raise ArgumentError, ~r/not a map of this version/, fn -> Map.read!(path) end
+  end
+end

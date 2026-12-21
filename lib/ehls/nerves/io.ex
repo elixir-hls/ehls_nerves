@@ -1,0 +1,80 @@
+defmodule EHLS.Nerves.IO do
+  @moduledoc """
+  What the functions elixir-hls generates call on Nerves (`EHLS.Runtime.Nerves`): the circuits' registers, mapped into
+  the BEAM's process (c_src/ehls_nerves.c). The numbers are `:hw_kernels`'.
+
+  An application does not call these: it calls its instances (`radio(:start)`, `levels(1, 2)`), `EHLS.GPIO` and the block
+  packages' functions. `EHLS.Nerves.FPGA` loads the FPGA and attaches it; before that, and after, every call raises
+  `:fpga_not_loaded`.
+
+  Any process may call, several at once: a call of several accesses (`peek/2`, `level_start/3`, ...) runs alone among such
+  calls.
+
+  Not there yet: the CPU ends by DMA (`end_send/5`, `end_request/5`) and events (`event_subscribe/7`).
+  """
+  @on_load :load_nif
+
+  @doc false
+  # built for the board, it does not load on the host, which a build does not need: the calls say so instead
+  def load_nif do
+    with {:error, reason} <- :erlang.load_nif(:filename.join(:code.priv_dir(:ehls_nerves), ~c"ehls_nerves"), 0),
+         do: :persistent_term.put({__MODULE__, :not_loaded}, reason)
+  end
+
+  defp not_loaded, do: :erlang.nif_error({:nif_not_loaded, :persistent_term.get({__MODULE__, :not_loaded}, nil)})
+
+  @doc false
+  def attach(_path, _size, _csrs, _regs, _mems), do: not_loaded()
+  @doc false
+  def detach, do: not_loaded()
+  @doc false
+  def identifier(_offset), do: not_loaded()
+
+  @doc "Starts / stops an instance: `:ok`, or `:timeout` for a start whose stop had not finished in time (started all the same)."
+  def pipe_enable(_pipeline, _on), do: not_loaded()
+
+  @doc "An instance of levels' arguments, then its start: the count of that start, or `:stopped`."
+  def level_start(_level, _pipeline, _words), do: not_loaded()
+
+  @doc "One element given to an input without DMA: `:ok`, `:full` or `:stopped`."
+  def end_push(_end, _pipeline, _words), do: not_loaded()
+
+  @doc "A stage's state words, of one moment; raises `:timeout` when they keep changing."
+  def peek(_stage, _words), do: not_loaded()
+
+  @doc "Words of a named state's memory."
+  def mem_read(_stage, _addr, _count), do: not_loaded()
+
+  @doc "A block package's register."
+  def reg_read(_reg), do: not_loaded()
+
+  @doc "Writes the low 32 bits of a value to a block package's register."
+  def reg_write(_reg, _value), do: not_loaded()
+
+  @doc "Bytes of a block package's memory (whole 32-bit words, little-endian)."
+  def memory_read(_mem, _offset, _count), do: not_loaded()
+
+  @doc "Writes whole 32-bit words to a block package's memory."
+  def memory_write(_mem, _offset, _binary), do: not_loaded()
+
+  @doc "`EHLS.pack/2`."
+  defdelegate pack(list, layout), to: EHLS
+
+  @doc "`EHLS.unpack/2`."
+  defdelegate unpack(binary, layout), to: EHLS
+
+  @doc false
+  def end_send(_end, _pipeline, _name, _tag, _input), do: not_yet("sending a binary to an instance (DMA)")
+  @doc false
+  def end_request(_end, _pipeline, _name, _tag, _bytes), do: not_yet("asking an instance for its output (DMA)")
+  # nothing can be in flight; stopping an instance cancels its ends
+  @doc false
+  def end_cancel(_end), do: :ok
+
+  @doc false
+  def event_subscribe(_topic, _name, _bits, _signed, _pid, _active, _stamps), do: not_yet("events (interrupts)")
+  @doc false
+  def event_unsubscribe(_topic, _pid), do: not_yet("events (interrupts)")
+
+  defp not_yet(what), do: raise(ArgumentError, "ehls_nerves: #{what} is not there yet")
+end
