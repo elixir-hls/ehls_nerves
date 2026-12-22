@@ -527,8 +527,7 @@ static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const ui
     if (!(get(PIPE_ENABLE) & (1u << p))) {
         answer = "stopped";
     } else if (end->now.busy && (end->next.busy || (input && PAD(end->now.len) != PAD(t.len)))) {
-        /* (the circuit takes the last word's pad from the length register, and may still be at the last word of this
-         * transfer when the next one starts: the two must agree) */
+        /* (the two pads: as on AtomVM; the circuit itself takes the pad together with the last word) */
         answer = "busy";
     } else {
         t.half = end->now.busy ? !end->now.half : 0;
