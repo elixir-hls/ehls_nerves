@@ -33,7 +33,7 @@ huge pages of 2 MiB (`HUGETLBFS`), one per input or output, and `/proc/self/page
 | instances of levels, `EHLS.GPIO`, block packages' registers and memories | yes |
 | one element at a time to an instance's input | yes |
 | binaries to and from an instance (DMA), up to 1 MiB each | yes |
-| events (`EHLS.PubSub`) | not yet: stops the build |
+| events (`EHLS.PubSub`), to any number of processes | yes |
 | `use EHLS, on: :nif` | not yet |
 
 ## Tests

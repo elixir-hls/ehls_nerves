@@ -13,7 +13,7 @@ defmodule EHLS.Nerves.IO do
   A binary to or from an instance goes by DMA, without waiting: the message `{name, tag, value}` comes to the caller when
   it is over. An end takes two transfers, the one in progress and the next; one is at most #{1024 * 1024} bytes.
 
-  Not there yet: events (`event_subscribe/7`).
+  Events come as messages, from `EHLS.Nerves.Events`.
   """
   @on_load :load_nif
 
@@ -73,8 +73,8 @@ defmodule EHLS.Nerves.IO do
   def end_cancel(_end), do: not_loaded()
 
   @doc false
-  # EHLS.Nerves.FPGA's, first once the design is the right one, which lets the ends work: the transfers that have finished, then {:select, _, _, :ready_input} to the caller at the next
-  # interrupt
+  # EHLS.Nerves.Events', first once the design is the right one, which lets the ends work: the finished transfers' messages,
+  # {:ok, [{topic, word, us}]} the events, then {:select, _, _, :ready_input} to the caller at the next interrupt
   def interrupt, do: not_loaded()
 
   @doc "`EHLS.pack/2`."
@@ -83,10 +83,8 @@ defmodule EHLS.Nerves.IO do
   @doc "`EHLS.unpack/2`."
   defdelegate unpack(binary, layout), to: EHLS
 
+  @doc "A topic's events as messages to a process, or no more: `EHLS.PubSub.subscribe/2`, `EHLS.Nerves.Events`."
+  defdelegate event_subscribe(topic, name, bits, signed, pid, active, stamps), to: EHLS.Nerves.Events, as: :subscribe
   @doc false
-  def event_subscribe(_topic, _name, _bits, _signed, _pid, _active, _stamps), do: not_yet("events (interrupts)")
-  @doc false
-  def event_unsubscribe(_topic, _pid), do: not_yet("events (interrupts)")
-
-  defp not_yet(what), do: raise(ArgumentError, "ehls_nerves: #{what} is not there yet")
+  defdelegate event_unsubscribe(topic, pid), to: EHLS.Nerves.Events, as: :unsubscribe
 end

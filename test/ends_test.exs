@@ -14,7 +14,7 @@ defmodule EHLS.Nerves.EndsTest do
     identifier: "test",
     identifier_at: 0x8000,
     sys_clk_hz: 100_000_000,
-    csrs: for(r <- 0..21, do: 4 * r),
+    csrs: for(r <- 0..27, do: 4 * r),
     pipelines: 4,
     peek_stages: 4,
     regs: [0x2C0],
@@ -31,14 +31,18 @@ defmodule EHLS.Nerves.EndsTest do
 
   defp attach(map \\ @map) do
     :ok = apply(IO, :attach, [~c"/dev/uio0" | Map.attach_args(map)])
-    IO.interrupt()
+    taken()
+  end
+
+  defp taken do
+    with {:ok, []} <- IO.interrupt(), do: :ok
   end
 
   defp run(words \\ @all), do: IO.reg_write(@run, words)
 
   defp interrupt(timeout \\ 1000) do
     receive do
-      {:select, _, _, :ready_input} -> IO.interrupt()
+      {:select, _, _, :ready_input} -> taken()
     after
       timeout -> :none
     end

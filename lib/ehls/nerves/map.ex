@@ -23,14 +23,14 @@ defmodule EHLS.Nerves.Map do
   ]
   defstruct @enforce_keys
 
-  @version 2
+  @version 3
   @none 0xFFFFFFFF
   @page 4096
 
   # hwstream's registers, in the order of the enum of c_src/ehls_nerves.c
   @csrs ~w(pipe_enable pipe_stopped level_sel level_word_sel level_word level_start level_issued peek_stage peek_sel
            peek_value peek_hold peek_done mem_addr mem_data mem_done push_sel push_word_sel push_word push push_room
-           ev_pending ev_enable)
+           ev_pending ev_enable events_level events_topic events_value events_time events_now events_pop)
   # a CPU end's, in the order of its EndRegs
   @end_regs ~w(base base_high length enable finished)
 
@@ -126,9 +126,13 @@ defmodule EHLS.Nerves.Map do
   end
 
   @doc false
-  # what EHLS.Nerves.IO.attach/5 takes after the device's path
+  # what EHLS.Nerves.IO.attach/6 takes after the device's path
   def attach_args(%__MODULE__{} = m) do
-    csrs = for o <- Enum.map(m.csrs, &(&1 || @none)) ++ [m.pipelines, m.peek_stages], into: <<>>, do: <<o::native-32>>
+    csrs =
+      for o <- Enum.map(m.csrs, &(&1 || @none)) ++ [m.pipelines, m.peek_stages, m.sys_clk_hz],
+          into: <<>>,
+          do: <<o::native-32>>
+
     regs = for o <- m.regs, into: <<>>, do: <<o::native-32>>
 
     mems =
