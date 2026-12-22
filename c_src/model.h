@@ -9,6 +9,9 @@
  * those of another. Their registers at 0x300 + 0x20 * end, in EndRegs' order. Nothing moves by itself: a write of n to
  * MODEL_RUN lets each engine move up to n words. The engines have a memory of their own, which the cache functions
  * bring together with the CPU's page: without them the bytes are wrong. The interrupt is an eventfd.
+ *
+ * The queue of events: a write to MODEL_EVENT is an event of the topic in MODEL_TOPIC, which came MODEL_AGO cycles before.
+ * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
  */
 #include <pthread.h>
 #include <sched.h>
@@ -26,6 +29,11 @@ static uint32_t model_words[1 << 16];
 #define MODEL_ENDS 4
 #define MODEL_END(e) ((0x300 + 0x20 * (e)) / 4)
 #define MODEL_RUN (0x2C0 / 4)
+#define MODEL_EVENT (0x2C4 / 4)
+#define MODEL_TOPIC (0x2C8 / 4)
+#define MODEL_AGO (0x2CC / 4)
+#define MODEL_ENDS_BIT (0x2D0 / 4)
+#define MODEL_QUEUE 256
 
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -38,7 +46,19 @@ static struct {
     uint32_t pending;
     int irq;
     bool masked;
+    struct { uint32_t topic, value, time; } queue[MODEL_QUEUE];
+    uint32_t first, count;
 } dma;
+
+/* the circuits' clock, 100 MHz */
+static uint32_t model_now(void) { return (uint32_t) ((uint64_t) enif_monotonic_time(ERL_NIF_NSEC) / 10); }
+
+/* the ends' events, each until it is cleared, and the queue's, as long as it holds one */
+static uint32_t model_pending(void)
+{
+    uint32_t bit = model_words[MODEL_ENDS_BIT] ? model_words[MODEL_ENDS_BIT] - 1 : MODEL_ENDS;
+    return dma.pending | (dma.count ? 1u << bit : 0);
+}
 
 static int model_open(void)
 {
@@ -47,7 +67,7 @@ static int model_open(void)
     }
     memset(dma.offset, 0, sizeof(dma.offset));
     memset(dma.finished, 0, sizeof(dma.finished));
-    dma.pending = 0;
+    dma.pending = dma.count = 0;
     dma.masked = false;
     return dma.irq = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
@@ -93,7 +113,7 @@ static void cache_refetch(uint8_t *p, size_t n) { memcpy(p, model_other_side(p),
 static void model_irq(void)
 {
     uint64_t one = 1;
-    if (!dma.masked && (dma.pending & model_words[EV_ENABLE])) {
+    if (!dma.masked && (model_pending() & model_words[EV_ENABLE])) {
         dma.masked = true;
         (void) !write(dma.irq, &one, sizeof(one));
     }
@@ -154,13 +174,18 @@ static bool model_dma_read(uint32_t at, uint32_t *v)
 {
     unsigned r = at / 4;
     bool end = r >= MODEL_END(0) && r < MODEL_END(MODEL_ENDS) && (r - MODEL_END(0)) % 8 == 4;
-    if (!end && r != EV_PENDING) {
+    if (!end && r != EV_PENDING && !(r >= EVENTS_LEVEL && r <= EVENTS_NOW)) {
         return false;
     }
     pthread_mutex_lock(&model_lock);
-    *v = end ? dma.finished[(r - MODEL_END(0)) / 8] : dma.pending;
+    *v = end ? dma.finished[(r - MODEL_END(0)) / 8]
+        : r == EVENTS_LEVEL ? dma.count
+        : r == EVENTS_TOPIC ? dma.queue[dma.first].topic
+        : r == EVENTS_VALUE ? dma.queue[dma.first].value
+        : r == EVENTS_TIME ? dma.queue[dma.first].time
+        : r == EVENTS_NOW ? model_now() : model_pending();
     pthread_mutex_unlock(&model_lock);
-    if (!end) {
+    if (r == EV_PENDING) {
         usleep(50);    /* time for an end to be cancelled and asked again between the interrupt and its end */
     }
     return true;
@@ -172,6 +197,17 @@ static void model_dma_write(uint32_t at, uint32_t v)
     pthread_mutex_lock(&model_lock);
     if (r == EV_PENDING) {
         dma.pending &= ~v;
+    } else if (r == EV_ENABLE) {
+        model_irq();
+    } else if (r == EVENTS_POP && dma.count) {
+        dma.first = (dma.first + 1) % MODEL_QUEUE;
+        dma.count--;
+    } else if (r == MODEL_EVENT && dma.count < MODEL_QUEUE) {
+        unsigned i = (dma.first + dma.count++) % MODEL_QUEUE;
+        dma.queue[i].topic = model_words[MODEL_TOPIC];
+        dma.queue[i].value = v;
+        dma.queue[i].time = model_now() - model_words[MODEL_AGO];
+        model_irq();
     } else if (r == MODEL_RUN) {
         for (unsigned e = 0; e < MODEL_ENDS; e++) {
             model_engine(e, v);

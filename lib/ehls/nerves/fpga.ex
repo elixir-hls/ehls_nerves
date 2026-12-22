@@ -20,14 +20,14 @@ defmodule EHLS.Nerves.FPGA do
 
   Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The process has the
   kernel set aside as many as are missing, which can fail when the memory is fragmented (`{:huge_pages, _}`); they stay set
-  aside when it stops, so that it can start again. It also takes the circuits' interrupt, at which the finished transfers'
-  messages go out.
+  aside when it stops, so that it can start again. The circuits' interrupt goes to
+  `EHLS.Nerves.Events`, which this process starts and stops.
 
   One per system. dfx-mgr must not run beside it: both load the FPGA.
   """
   use GenServer
   require Logger
-  alias EHLS.Nerves.{IO, Map}
+  alias EHLS.Nerves.{Events, IO, Map}
 
   @overlay "/sys/kernel/config/device-tree/overlays/ehls"
   @firmware "/lib/firmware"
@@ -59,20 +59,16 @@ defmodule EHLS.Nerves.FPGA do
   def handle_call(:map, _from, map), do: {:reply, map, map}
 
   @impl true
-  def handle_info({:select, _, _, :ready_input}, map) do
-    case IO.interrupt() do
-      :ok -> {:noreply, map}
-      {:error, reason} -> {:stop, {:interrupt, reason}, map}
-    end
-  end
-
+  # without its Events the circuits' messages would not come (System.cmd's port says its exit here too)
+  def handle_info({:EXIT, pid, reason}, map) when is_pid(pid), do: {:stop, reason, map}
   def handle_info(_, map), do: {:noreply, map}
 
   @impl true
   def terminate(_reason, _map), do: unload()
 
-  # first the calls (detach waits for those running), then the overlay
+  # first the interrupt, then the calls (detach waits for those running), then the overlay
   defp unload do
+    Events.stop()
     :ok = IO.detach()
     if File.dir?(@overlay), do: File.rmdir!(@overlay)
     :ok
@@ -91,7 +87,7 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- huge_pages(length(map.ends)),
          :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
          :ok <- identified(map),
-         :ok <- step(:interrupt, IO.interrupt()) do
+         {:ok, _} <- Events.start_link([]) do
       {:ok, map}
     end
   end

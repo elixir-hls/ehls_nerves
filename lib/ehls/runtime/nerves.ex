@@ -5,8 +5,6 @@ defmodule EHLS.Runtime.Nerves do
   application's own compile, by
 
       config :elixir_hls, soc: EHLS.SoC.LiteX, runtime: EHLS.Runtime.Nerves
-
-  Events (`EHLS.PubSub`) are not there yet: they stop the build.
   """
   @behaviour EHLS.Runtime
 
@@ -20,19 +18,5 @@ defmodule EHLS.Runtime.Nerves do
   def socs, do: [:litex]
 
   @impl true
-  def generate(out) do
-    supported!(Path.join(out, "hw"))
-    EHLS.Runtime.write_indices(out, module())
-  end
-
-  defp supported!(hw) do
-    topics = for t <- json(hw, "topics.json"), do: t["name"]
-
-    if topics != [], do: raise("ehls_nerves: events are not there yet: #{Enum.join(topics, ", ")}")
-  end
-
-  defp json(hw, name) do
-    path = Path.join(hw, name)
-    if File.exists?(path), do: path |> File.read!() |> JSON.decode!(), else: []
-  end
+  def generate(out), do: EHLS.Runtime.write_indices(out, module())
 end

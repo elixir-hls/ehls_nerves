@@ -28,7 +28,8 @@
 enum {
     PIPE_ENABLE, PIPE_STOPPED, LEVEL_SEL, LEVEL_WORD_SEL, LEVEL_WORD, LEVEL_START, LEVEL_ISSUED,
     PEEK_STAGE, PEEK_SEL, PEEK_VALUE, PEEK_HOLD, PEEK_DONE, MEM_ADDR, MEM_DATA, MEM_DONE,
-    PUSH_SEL, PUSH_WORD_SEL, PUSH_WORD, PUSH, PUSH_ROOM, EV_PENDING, EV_ENABLE, CSR_COUNT
+    PUSH_SEL, PUSH_WORD_SEL, PUSH_WORD, PUSH, PUSH_ROOM, EV_PENDING, EV_ENABLE,
+    EVENTS_LEVEL, EVENTS_TOPIC, EVENTS_VALUE, EVENTS_TIME, EVENTS_NOW, EVENTS_POP, CSR_COUNT
 };
 
 #define NONE UINT32_MAX    /* a register this SoC does not have */
@@ -40,6 +41,7 @@ enum {
 #define LINE 64            /* a cache line of the Cortex-A53 */
 #define LONG_COPY (256u << 10)    /* more bytes than this: on a dirty scheduler (about 0.15 ms) */
 #define MAX_ENDS 31        /* an event bit each, and one for the events' queue */
+#define MAX_EVENTS 128     /* taken at one interrupt (about 0.5 ms); the queue raises it again for the others */
 #define SETTLE_US 20       /* after a cancel: what the engine had asked for or handed over comes and goes within it */
 
 typedef struct {
@@ -70,14 +72,14 @@ static struct {
     volatile uint32_t *base;
     size_t size;
     uint32_t csr[CSR_COUNT];
-    uint32_t pipelines, peek_stages;
+    uint32_t pipelines, peek_stages, sys_clk_hz;
     uint32_t *regs;
     unsigned reg_count;
     Mem *mems;
     unsigned mem_count;
     End ends[MAX_ENDS];
     unsigned end_count;
-    bool ends_on;    /* since the first interrupt/0: before it nothing is written, the design may be another */
+    bool irq_on;    /* since the first interrupt/0: before it nothing is written, the design may be another */
     int *irq;    /* a resource: the uio device's file, readable once the interrupt has come */
 } dev;
 
@@ -232,7 +234,7 @@ static void unmap(ErlNifEnv *env)
     if (!dev.base) {
         return;
     }
-    if (dev.ends_on) {
+    if (dev.irq_on) {
         put(EV_ENABLE, 0);
         for (unsigned e = 0; e < dev.end_count; e++) {
             bus_write(dev.ends[e].regs.enable, 0);
@@ -280,7 +282,7 @@ static bool inside(uint32_t at, uint32_t bytes, size_t size)
 }
 
 /* attach(Path, Size, Csrs, Regs, Mems, Ends): the binaries of native 32-bit words EHLS.Nerves.Map.attach_args/1 makes. Csrs: the
- * offsets in the enum's order, then the number of instances and of states; Regs: offsets; Mems: offset, bytes, writable; Ends: EndRegs.
+ * offsets in the enum's order, then the number of instances and of states, and the circuits' clock; Regs: offsets; Mems: offset, bytes, writable; Ends: EndRegs.
  * {error, {huge_pages, Had}} when there is no page for every end. */
 static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
@@ -289,7 +291,7 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     ErlNifUInt64 size;
     ErlNifBinary csrs, regs, mems, ends;
     if (enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1) <= 0 || !enif_get_uint64(env, argv[1], &size) || size == 0
-        || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 2)
+        || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 3)
         || !words_of(env, argv[3], 4, &regs) || !words_of(env, argv[4], sizeof(Mem), &mems)
         || !words_of(env, argv[5], sizeof(EndRegs), &ends) || ends.size / sizeof(EndRegs) > MAX_ENDS) {
         return enif_make_badarg(env);
@@ -322,9 +324,16 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
         }
     }
     unsigned end_count = ends.size / sizeof(EndRegs);
-    uint32_t ev[2];
+    uint32_t ev[CSR_COUNT - EV_PENDING], sys_clk_hz;
     memcpy(ev, csrs.data + 4 * EV_PENDING, sizeof(ev));
-    if (end_count && (ev[0] == NONE || ev[1] == NONE)) {
+    memcpy(&sys_clk_hz, csrs.data + 4 * (CSR_COUNT + 2), 4);
+    bool events = ev[EVENTS_LEVEL - EV_PENDING] != NONE;
+    for (unsigned i = 0; i < (events ? CSR_COUNT - EV_PENDING : end_count ? 2 : 0); i++) {
+        if (ev[i] == NONE) {
+            return enif_make_badarg(env);
+        }
+    }
+    if (sys_clk_hz < 1000000) {
         return enif_make_badarg(env);
     }
 
@@ -374,7 +383,8 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     memcpy(dev.csr, csrs.data, 4 * CSR_COUNT);
     memcpy(&dev.pipelines, csrs.data + 4 * CSR_COUNT, 4);
     memcpy(&dev.peek_stages, csrs.data + 4 * (CSR_COUNT + 1), 4);
-    if (end_count) {
+    dev.sys_clk_hz = sys_clk_hz;
+    if (end_count || events) {
         dev.irq = enif_alloc_resource(irq_type, sizeof(*dev.irq));
         *dev.irq = fd;
     } else {
@@ -516,7 +526,7 @@ static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const ui
         || !enif_is_atom(env, argv[2]) || !enif_is_atom(env, argv[3]) || len == 0 || len > HALF) {
         return enif_make_badarg(env);
     }
-    if (!dev.ends_on) {
+    if (!dev.irq_on) {
         return raise(env, "fpga_not_loaded");
     }
     End *end = &dev.ends[e];
@@ -606,13 +616,51 @@ static void finish(ErlNifEnv *env, unsigned e)
     enif_mutex_unlock(end_locks[e]);
 }
 
-/* interrupt(): the transfers that have finished, then the interrupt again, once: {select, _, _, ready_input} to the
- * calling process when it comes. The first call lets the ends work. */
+/* The events in the FPGA's queue, oldest first: {Topic, Value, Us}, the value's word as it is and when it came on
+ * erlang:monotonic_time(microsecond)'s clock. */
+static ERL_NIF_TERM events_take(ErlNifEnv *env)
+{
+    struct { uint32_t topic, value, time; } taken[MAX_EVENTS];
+    unsigned n = 0;
+    while (n < MAX_EVENTS && get(EVENTS_LEVEL)) {
+        taken[n].topic = get(EVENTS_TOPIC);
+        taken[n].value = get(EVENTS_VALUE);
+        taken[n].time = get(EVENTS_TIME);
+        put(EVENTS_POP, 1);
+        n++;
+    }
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    if (n == 0) {
+        return list;
+    }
+    /* the two clocks read together: of three tries, that in which this thread was held up the least */
+    ErlNifTime us = 0, best = 0;
+    uint32_t now = 0;
+    for (int i = 0; i < 3; i++) {
+        ErlNifTime before = enif_monotonic_time(ERL_NIF_USEC);
+        uint32_t cycles = get(EVENTS_NOW);
+        ErlNifTime after = enif_monotonic_time(ERL_NIF_USEC);
+        if (i == 0 || after - before < best) {
+            best = after - before;
+            us = after;
+            now = cycles;
+        }
+    }
+    while (n--) {
+        ErlNifTime ago = (ErlNifTime) (uint32_t) (now - taken[n].time) * 1000000 / dev.sys_clk_hz;
+        list = enif_make_list_cell(env, enif_make_tuple3(env, enif_make_uint(env, taken[n].topic), enif_make_uint(env, taken[n].value),
+                                                         enif_make_int64(env, us - ago)), list);
+    }
+    return list;
+}
+
+/* interrupt() -> {ok, Events}: the transfers that have finished, the events that have come, then the interrupt again,
+ * once: {select, _, _, ready_input} to the calling process when it comes. The first call lets the interrupt come. */
 static ERL_NIF_TERM interrupt(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 {
     (void) argv;
     if (!dev.irq) {
-        return atom(env, "ok");    /* no end: nothing to wait for */
+        return enif_make_tuple2(env, atom(env, "ok"), enif_make_list(env, 0));    /* no source: nothing to wait for */
     }
     irq_seen(*dev.irq);
     uint32_t bits = get(EV_PENDING);
@@ -622,15 +670,17 @@ static ERL_NIF_TERM interrupt(ErlNifEnv *env, const ERL_NIF_TERM argv[])
             finish(env, e);
         }
     }
-    if (!dev.ends_on) {
-        put(EV_ENABLE, (1u << dev.end_count) - 1);
-        dev.ends_on = true;
+    ERL_NIF_TERM events = has(EVENTS_LEVEL) ? events_take(env) : enif_make_list(env, 0);
+    if (!dev.irq_on) {
+        /* a bit per end, then the queue's, set for as long as an event is in it */
+        put(EV_ENABLE, ((1u << dev.end_count) - 1) | (has(EVENTS_LEVEL) ? 1u << dev.end_count : 0));
+        dev.irq_on = true;
     }
     if (!irq_unmask(*dev.irq)) {
         return posix_error(env, errno);
     }
     return enif_select(env, *dev.irq, ERL_NIF_SELECT_READ, dev.irq, NULL, atom(env, "undefined")) < 0
-        ? enif_make_tuple2(env, atom(env, "error"), atom(env, "select")) : atom(env, "ok");
+        ? enif_make_tuple2(env, atom(env, "error"), atom(env, "select")) : enif_make_tuple2(env, atom(env, "ok"), events);
 }
 
 /* the bytes interrupt/0 may have to copy */

@@ -10,7 +10,7 @@ defmodule EHLS.Nerves.IOTest do
     identifier: "test",
     identifier_at: 0x8000,
     sys_clk_hz: 100_000_000,
-    csrs: for(r <- 0..21, do: 4 * r),
+    csrs: for(r <- 0..27, do: 4 * r),
     pipelines: 4,
     peek_stages: 4,
     regs: [0x100, 0x104],
@@ -119,7 +119,7 @@ defmodule EHLS.Nerves.IOTest do
   end
 
   test "registers the SoC does not have: badarg" do
-    :ok = attach(%{@map | csrs: Enum.map(0..21, &if(&1 < 2, do: 4 * &1))})
+    :ok = attach(%{@map | csrs: Enum.map(0..27, &if(&1 < 2, do: 4 * &1))})
     assert IO.pipe_enable(0, false) == :ok
 
     for f <- [
