@@ -18,6 +18,11 @@ defmodule EHLS.Nerves.FPGA do
   then attaches it for `EHLS.Nerves.IO`. Nothing touches the FPGA before: an access while it is not configured can hang the
   CPU.
 
+  Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The process has the
+  kernel set aside as many as are missing, which can fail when the memory is fragmented (`{:huge_pages, _}`); they stay set
+  aside when it stops, so that it can start again. It also takes the circuits' interrupt, at which the finished transfers'
+  messages go out.
+
   One per system. dfx-mgr must not run beside it: both load the FPGA.
   """
   use GenServer
@@ -54,6 +59,16 @@ defmodule EHLS.Nerves.FPGA do
   def handle_call(:map, _from, map), do: {:reply, map, map}
 
   @impl true
+  def handle_info({:select, _, _, :ready_input}, map) do
+    case IO.interrupt() do
+      :ok -> {:noreply, map}
+      {:error, reason} -> {:stop, {:interrupt, reason}, map}
+    end
+  end
+
+  def handle_info(_, map), do: {:noreply, map}
+
+  @impl true
   def terminate(_reason, _map), do: unload()
 
   # first the calls (detach waits for those running), then the overlay
@@ -73,8 +88,10 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- expect(:overlay, Path.join(@overlay, "status"), "applied"),
          :ok <- expect(:fpga_manager, "/sys/class/fpga_manager/fpga0/state", "operating"),
          {:ok, dev} <- uio(map.base, 40),
+         :ok <- huge_pages(length(map.ends)),
          :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
-         :ok <- identified(map) do
+         :ok <- identified(map),
+         :ok <- step(:interrupt, IO.interrupt()) do
       {:ok, map}
     end
   end
@@ -87,6 +104,18 @@ defmodule EHLS.Nerves.FPGA do
       {:ok, s} -> if String.trim(s) == value, do: :ok, else: {:error, {what, String.trim(s), dmesg()}}
       {:error, why} -> {:error, {what, why}}
     end
+  end
+
+  # the free ones made up to n
+  defp huge_pages(0), do: :ok
+
+  defp huge_pages(n) do
+    dir = "/sys/kernel/mm/hugepages/hugepages-2048kB"
+    count = fn name -> Path.join(dir, name) |> File.read!() |> String.trim() |> String.to_integer() end
+    missing = n - count.("free_hugepages")
+    if missing > 0, do: File.write!(Path.join(dir, "nr_hugepages"), "#{count.("nr_hugepages") + missing}")
+    free = count.("free_hugepages")
+    if free >= n, do: :ok, else: {:error, {:huge_pages, needed: n, free: free}}
   end
 
   defp identified(map) do
