@@ -1,10 +1,7 @@
 defmodule EHLS.Runtime.Nerves do
   @moduledoc """
   elixir-hls' runtime backend for Nerves: the generated functions call `EHLS.Nerves.IO`, which reaches the LiteX SoC's
-  registers through Linux. Chosen by the board's package (`EHLS_RUNTIME=EHLS.Runtime.Nerves` in its build) and, for the
-  application's own compile, by
-
-      config :elixir_hls, soc: EHLS.SoC.LiteX, runtime: EHLS.Runtime.Nerves
+  registers through Linux. The board's package names it (`c:EHLS.Target.backends/0`).
   """
   @behaviour EHLS.Runtime
 

@@ -6,10 +6,7 @@ loads the circuits written in Elixir and uses them from the BEAM. A board's pack
 
 ## Use
 
-```elixir
-# config/config.exs
-config :elixir_hls, soc: EHLS.SoC.LiteX, runtime: EHLS.Runtime.Nerves
-```
+The board's package chooses this runtime; the application starts the FPGA:
 
 ```elixir
 # the application's supervisor: the FPGA first, what uses it after it
