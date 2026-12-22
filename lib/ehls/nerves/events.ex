@@ -97,10 +97,8 @@ defmodule EHLS.Nerves.Events do
   end
 
   # the low bits of the queue's word
-  defp value({bits, true}, word) do
-    <<v::signed-size(bits)>> = <<word::size(bits)>>
-    v
+  defp value({bits, signed}, word) do
+    v = Bitwise.band(word, 2 ** bits - 1)
+    if signed and v >= 2 ** (bits - 1), do: v - 2 ** bits, else: v
   end
-
-  defp value({bits, false}, word), do: Bitwise.band(word, 2 ** bits - 1)
 end
