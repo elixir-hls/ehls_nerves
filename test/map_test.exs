@@ -43,6 +43,28 @@ defmodule EHLS.Nerves.MapTest do
            ]
 
     assert {m.pipelines, m.peek_stages, m.identifier_at, m.sys_clk_hz} == {2, 3, 0x800, 100_000_000}
+    assert {m.ends, m.interrupt} == {[], nil}
+  end
+
+  test "the CPU ends' registers, as many ends as there are, and the interrupt" do
+    regs =
+      for e <- 0..1, {r, i} <- Enum.with_index(~w(base length enable done base_high finished)), into: %{} do
+        {"hwstream_end#{e}_#{r}", %{"addr" => @base + 0x1100 + 0x20 * e + 4 * i}}
+      end
+
+    csr =
+      update_in(@csr["csr_registers"], &Elixir.Map.merge(&1, regs)) |> put_in(["constants", "hwstream_interrupt"], 1)
+
+    m = Map.build(csr, @packages, @base, 100_000_000)
+    # base, base_high, length, enable, finished
+    assert m.ends == [[0x1100, 0x1110, 0x1104, 0x1108, 0x1114], [0x1120, 0x1130, 0x1124, 0x1128, 0x1134]]
+    assert m.interrupt == 1
+
+    csr = update_in(csr["csr_registers"], &Elixir.Map.delete(&1, "hwstream_end1_base_high"))
+
+    assert_raise ArgumentError, ~r/no register hwstream_end1_base_high/, fn ->
+      Map.build(csr, @packages, @base, 100_000_000)
+    end
   end
 
   test "a SoC of other circuits is refused" do

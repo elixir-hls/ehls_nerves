@@ -10,7 +10,10 @@ defmodule EHLS.Nerves.IO do
   Any process may call, several at once: a call of several accesses (`peek/2`, `level_start/3`, ...) runs alone among such
   calls.
 
-  Not there yet: the CPU ends by DMA (`end_send/5`, `end_request/5`) and events (`event_subscribe/7`).
+  A binary to or from an instance goes by DMA, without waiting: the message `{name, tag, value}` comes to the caller when
+  it is over. An end takes two transfers, the one in progress and the next; one is at most #{1024 * 1024} bytes.
+
+  Not there yet: events (`event_subscribe/7`).
   """
   @on_load :load_nif
 
@@ -24,7 +27,7 @@ defmodule EHLS.Nerves.IO do
   defp not_loaded, do: :erlang.nif_error({:nif_not_loaded, :persistent_term.get({__MODULE__, :not_loaded}, nil)})
 
   @doc false
-  def attach(_path, _size, _csrs, _regs, _mems), do: not_loaded()
+  def attach(_path, _size, _csrs, _regs, _mems, _ends), do: not_loaded()
   @doc false
   def detach, do: not_loaded()
   @doc false
@@ -57,19 +60,28 @@ defmodule EHLS.Nerves.IO do
   @doc "Writes whole 32-bit words to a block package's memory."
   def memory_write(_mem, _offset, _binary), do: not_loaded()
 
+  @doc """
+  Gives packed elements to an instance's input: `{name, tag, :sent}` comes once they have been read. `:busy` when the end has
+  two transfers already, or when the two would leave a different number of bytes unused in their last words; `:stopped`.
+  """
+  def end_send(_end, _pipeline, _name, _tag, _input), do: not_loaded()
+
+  @doc "Asks an instance's output for its next bytes: `{name, tag, binary}` comes once they are there. `:busy`, `:stopped` as `end_send/5`."
+  def end_request(_end, _pipeline, _name, _tag, _bytes), do: not_loaded()
+
+  @doc "Cancels an end's transfers: no message follows (one sent before may be in the mailbox)."
+  def end_cancel(_end), do: not_loaded()
+
+  @doc false
+  # EHLS.Nerves.FPGA's, first once the design is the right one, which lets the ends work: the transfers that have finished, then {:select, _, _, :ready_input} to the caller at the next
+  # interrupt
+  def interrupt, do: not_loaded()
+
   @doc "`EHLS.pack/2`."
   defdelegate pack(list, layout), to: EHLS
 
   @doc "`EHLS.unpack/2`."
   defdelegate unpack(binary, layout), to: EHLS
-
-  @doc false
-  def end_send(_end, _pipeline, _name, _tag, _input), do: not_yet("sending a binary to an instance (DMA)")
-  @doc false
-  def end_request(_end, _pipeline, _name, _tag, _bytes), do: not_yet("asking an instance for its output (DMA)")
-  # nothing can be in flight; stopping an instance cancels its ends
-  @doc false
-  def end_cancel(_end), do: :ok
 
   @doc false
   def event_subscribe(_topic, _name, _bits, _signed, _pid, _active, _stamps), do: not_yet("events (interrupts)")

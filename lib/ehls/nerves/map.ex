@@ -5,17 +5,34 @@ defmodule EHLS.Nerves.Map do
   circuit.
 
   `base` and `size` are the window the registers and memories are in (the uio device's), the other addresses offsets in it.
+  `ends` has the registers of each CPU end, `interrupt` the number of the circuits' interrupt among the SoC's (`nil`: none).
   """
-  @enforce_keys [:base, :size, :identifier, :identifier_at, :sys_clk_hz, :csrs, :pipelines, :peek_stages, :regs, :mems]
+  @enforce_keys [
+    :base,
+    :size,
+    :identifier,
+    :identifier_at,
+    :sys_clk_hz,
+    :csrs,
+    :pipelines,
+    :peek_stages,
+    :regs,
+    :mems,
+    :ends,
+    :interrupt
+  ]
   defstruct @enforce_keys
 
-  @version 1
+  @version 2
   @none 0xFFFFFFFF
   @page 4096
 
   # hwstream's registers, in the order of the enum of c_src/ehls_nerves.c
   @csrs ~w(pipe_enable pipe_stopped level_sel level_word_sel level_word level_start level_issued peek_stage peek_sel
-           peek_value peek_hold peek_done mem_addr mem_data mem_done push_sel push_word_sel push_word push push_room)
+           peek_value peek_hold peek_done mem_addr mem_data mem_done push_sel push_word_sel push_word push push_room
+           ev_pending ev_enable)
+  # a CPU end's, in the order of its EndRegs
+  @end_regs ~w(base base_high length enable finished)
 
   @doc false
   def csrs, do: @csrs
@@ -63,8 +80,22 @@ defmodule EHLS.Nerves.Map do
       pipelines: csr["constants"]["hwstream_pipelines"] || 0,
       peek_stages: csr["constants"]["hwstream_peek_stages"] || 0,
       regs: in_order!(numbered),
-      mems: mems
+      mems: mems,
+      ends: ends(at),
+      interrupt: csr["constants"]["hwstream_interrupt"]
     }
+  end
+
+  # hwstream_end0_base, ... as many as there are
+  defp ends(at) do
+    Stream.from_index()
+    |> Stream.take_while(&at.("hwstream_end#{&1}_base"))
+    |> Enum.map(fn n ->
+      for r <- @end_regs do
+        name = "hwstream_end#{n}_#{r}"
+        at.(name) || raise(ArgumentError, "ehls_map: the SoC has no register #{name}: no DMA to the memory of Linux?")
+      end
+    end)
   end
 
   # up to the end of the last register block (LiteX gives each at most 4 KiB) or package memory, in whole pages; csr.json's
@@ -103,6 +134,7 @@ defmodule EHLS.Nerves.Map do
     mems =
       for {o, bytes, w} <- m.mems, into: <<>>, do: <<o::native-32, bytes::native-32, if(w, do: 1, else: 0)::native-32>>
 
-    [m.size, csrs, regs, mems]
+    ends = for o <- List.flatten(m.ends), into: <<>>, do: <<o::native-32>>
+    [m.size, csrs, regs, mems, ends]
   end
 end

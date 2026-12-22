@@ -2,17 +2,24 @@
  * EHLS.Nerves.IO's NIFs: what the functions elixir-hls generates call to use the circuits, over the LiteX SoC's
  * registers mapped into this process (a uio device of the overlay EHLS.Nerves.FPGA applies).
  *
- * The addresses come at run time (attach/5, the build's ehls_map.etf), so one library serves every circuit.
+ * The addresses come at run time (attach/6, the build's ehls_map.etf), so one library serves every circuit.
  *
  * Two locks. `attached` (read / write): every call holds it to read, so that detach/0, which unmaps, waits for the calls
  * running and none touches the FPGA once it has returned. `sequence`: a call that selects something and then reads or
  * writes it (peek, mem_read, level_start, end_push, pipe_enable) holds it throughout, as the BEAM runs several at once.
+ *
+ * The CPU ends (end_send, end_request, end_cancel, interrupt): a DMA engine each, which reads or writes a page of 2 MiB
+ * of this process, one piece of physical memory whose address the kernel tells. The binaries are copied to and from it:
+ * the collector may move them. The page's halves are the transfer in progress and the one after it. The engine does not
+ * see the CPU's caches, so they are cleaned before it reads and invalidated after it has written. An end's lock is held
+ * for everything done to it, the copy included.
  */
 #include <erl_nif.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -21,16 +28,43 @@
 enum {
     PIPE_ENABLE, PIPE_STOPPED, LEVEL_SEL, LEVEL_WORD_SEL, LEVEL_WORD, LEVEL_START, LEVEL_ISSUED,
     PEEK_STAGE, PEEK_SEL, PEEK_VALUE, PEEK_HOLD, PEEK_DONE, MEM_ADDR, MEM_DATA, MEM_DONE,
-    PUSH_SEL, PUSH_WORD_SEL, PUSH_WORD, PUSH, PUSH_ROOM, CSR_COUNT
+    PUSH_SEL, PUSH_WORD_SEL, PUSH_WORD, PUSH, PUSH_ROOM, EV_PENDING, EV_ENABLE, CSR_COUNT
 };
 
 #define NONE UINT32_MAX    /* a register this SoC does not have */
 #define MAX_WORDS 256
 #define LONG_WORDS 1000    /* more accesses than this: on a dirty scheduler (about 0.7 us each on the KR260) */
 
+#define PAGE (2u << 20)
+#define HALF (PAGE / 2)    /* the longest transfer */
+#define LINE 64            /* a cache line of the Cortex-A53 */
+#define LONG_COPY (256u << 10)    /* more bytes than this: on a dirty scheduler (about 0.15 ms) */
+#define MAX_ENDS 31        /* an event bit each, and one for the events' queue */
+#define SETTLE_US 20       /* after a cancel: what the engine had asked for or handed over comes and goes within it */
+
 typedef struct {
     uint32_t offset, bytes, writable;
 } Mem;
+
+/* an end's registers, the offsets as in EHLS.Nerves.Map's ends */
+typedef struct {
+    uint32_t base, base_high, length, enable, finished;
+} EndRegs;
+
+typedef struct {
+    bool busy, output;
+    ErlNifPid owner;
+    ERL_NIF_TERM name, tag;    /* atoms: the same in every environment */
+    unsigned half;
+    uint32_t len;
+} Transfer;
+
+typedef struct {
+    EndRegs regs;
+    uint8_t *page;
+    uint64_t physical;
+    Transfer now, next;
+} End;
 
 static struct {
     volatile uint32_t *base;
@@ -41,16 +75,80 @@ static struct {
     unsigned reg_count;
     Mem *mems;
     unsigned mem_count;
+    End ends[MAX_ENDS];
+    unsigned end_count;
+    bool ends_on;    /* since the first interrupt/0: before it nothing is written, the design may be another */
+    int *irq;    /* a resource: the uio device's file, readable once the interrupt has come */
 } dev;
 
 static ErlNifRWLock *attached;
 static ErlNifMutex *sequence;
+static ErlNifMutex *end_locks[MAX_ENDS];
+static ErlNifResourceType *irq_type;
 
 #ifdef EHLS_NERVES_MODEL
 #include "model.h"
 #else
 static inline uint32_t bus_read(uint32_t at) { return dev.base[at / 4]; }
 static inline void bus_write(uint32_t at, uint32_t v) { dev.base[at / 4] = v; }
+
+/* a page of one piece of physical memory: a huge page (EHLS.Nerves.FPGA has the kernel set some aside), its address from
+ * /proc/self/pagemap (root only) */
+static uint8_t *page_new(unsigned end, uint64_t *physical)
+{
+    (void) end;
+    uint8_t *p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE | MAP_LOCKED, -1, 0);
+    if (p == MAP_FAILED) {
+        return NULL;
+    }
+    memset(p, 0, PAGE);
+    uint64_t entry = 0;
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    long small = sysconf(_SC_PAGESIZE);
+    bool ok = fd >= 0 && pread(fd, &entry, 8, (off_t) ((uintptr_t) p / small * 8)) == 8;
+    if (fd >= 0) {
+        close(fd);
+    }
+    *physical = (entry & ((1ull << 55) - 1)) * small;
+    if (!ok || !(entry >> 63) || *physical == 0 || *physical % PAGE) {
+        munmap(p, PAGE);
+        errno = EACCES;
+        return NULL;
+    }
+    return p;
+}
+
+static void page_free(uint8_t *p) { munmap(p, PAGE); }
+
+#ifdef __aarch64__
+#define EACH_LINE(op, p, n)                                                                      \
+    __asm__ volatile("dsb sy" ::: "memory");                                                     \
+    for (uintptr_t a = (uintptr_t) (p); a < (uintptr_t) (p) + (n); a += LINE) {                  \
+        __asm__ volatile("dc " op ", %0" :: "r"(a) : "memory");                                  \
+    }                                                                                            \
+    __asm__ volatile("dsb sy" ::: "memory")
+#else
+#define EACH_LINE(op, p, n) (void) (p), (void) (n)    /* no such board: it loads, and has no device to attach */
+#endif
+
+/* what the CPU wrote is in memory, for the engine to read */
+static void cache_clean(uint8_t *p, size_t n) { EACH_LINE("cvac", p, n); }
+/* nothing of these bytes is left in the caches, for the engine to write */
+static void cache_drop(uint8_t *p, size_t n) { EACH_LINE("civac", p, n); }
+/* what the engine wrote is what the CPU reads: a line the CPU has fetched ahead meanwhile goes */
+static void cache_refetch(uint8_t *p, size_t n) { EACH_LINE("civac", p, n); }
+
+/* the uio device: a read takes note of the interrupt, a write of 1 lets the next one through */
+static void irq_seen(int fd)
+{
+    int32_t count;
+    (void) !read(fd, &count, sizeof(count));
+}
+static bool irq_unmask(int fd)
+{
+    int32_t on = 1;
+    return write(fd, &on, sizeof(on)) == sizeof(on);
+}
 #endif
 
 static inline uint32_t get(int r) { return bus_read(dev.csr[r]); }
@@ -121,16 +219,48 @@ static ERL_NIF_TERM with_fpga(ErlNifEnv *env, const ERL_NIF_TERM argv[], Body bo
 
 /* ---- attach / detach ---- */
 
-static void unmap(void)
+static void settle(void)
 {
-    if (dev.base) {
-#ifndef EHLS_NERVES_MODEL
-        munmap((void *) dev.base, dev.size);
-#endif
-        enif_free(dev.regs);
-        enif_free(dev.mems);
-        memset(&dev, 0, sizeof(dev));
+    ErlNifTime until = enif_monotonic_time(ERL_NIF_USEC) + SETTLE_US;
+    while (enif_monotonic_time(ERL_NIF_USEC) <= until) {
     }
+}
+
+/* the engines first: once their words have settled nothing writes to the pages any more */
+static void unmap(ErlNifEnv *env)
+{
+    if (!dev.base) {
+        return;
+    }
+    if (dev.ends_on) {
+        put(EV_ENABLE, 0);
+        for (unsigned e = 0; e < dev.end_count; e++) {
+            bus_write(dev.ends[e].regs.enable, 0);
+        }
+        settle();
+    }
+    for (unsigned e = 0; e < dev.end_count; e++) {
+        page_free(dev.ends[e].page);
+    }
+    if (dev.irq) {
+        enif_select(env, *dev.irq, ERL_NIF_SELECT_STOP, dev.irq, NULL, atom(env, "undefined"));
+        enif_release_resource(dev.irq);
+    }
+#ifndef EHLS_NERVES_MODEL
+    munmap((void *) dev.base, dev.size);
+#endif
+    enif_free(dev.regs);
+    enif_free(dev.mems);
+    memset(&dev, 0, sizeof(dev));
+}
+
+/* enif_select has let go of the file */
+static void irq_stop(ErlNifEnv *env, void *obj, ErlNifEvent fd, int direct)
+{
+    (void) env;
+    (void) obj;
+    (void) direct;
+    close(fd);
 }
 
 static ERL_NIF_TERM posix_error(ErlNifEnv *env, int e)
@@ -149,17 +279,19 @@ static bool inside(uint32_t at, uint32_t bytes, size_t size)
     return at % 4 == 0 && at < size && bytes <= size - at;
 }
 
-/* attach(Path, Size, Csrs, Regs, Mems): the binaries of native 32-bit words EHLS.Nerves.Map.attach_args/1 makes. Csrs: the
- * offsets in the enum's order, then the number of instances and of states; Regs: offsets; Mems: offset, bytes, writable. */
+/* attach(Path, Size, Csrs, Regs, Mems, Ends): the binaries of native 32-bit words EHLS.Nerves.Map.attach_args/1 makes. Csrs: the
+ * offsets in the enum's order, then the number of instances and of states; Regs: offsets; Mems: offset, bytes, writable; Ends: EndRegs.
+ * {error, {huge_pages, Had}} when there is no page for every end. */
 static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
     (void) argc;
     char path[256];
     ErlNifUInt64 size;
-    ErlNifBinary csrs, regs, mems;
+    ErlNifBinary csrs, regs, mems, ends;
     if (enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1) <= 0 || !enif_get_uint64(env, argv[1], &size) || size == 0
         || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 2)
-        || !words_of(env, argv[3], 4, &regs) || !words_of(env, argv[4], sizeof(Mem), &mems)) {
+        || !words_of(env, argv[3], 4, &regs) || !words_of(env, argv[4], sizeof(Mem), &mems)
+        || !words_of(env, argv[5], sizeof(EndRegs), &ends) || ends.size / sizeof(EndRegs) > MAX_ENDS) {
         return enif_make_badarg(env);
     }
     /* every address checked once here: the calls check numbers only */
@@ -183,32 +315,71 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
             return enif_make_badarg(env);
         }
     }
-
-#ifdef EHLS_NERVES_MODEL
-    void *base = model_memory(size);
-#else
-    int fd = open(path, O_RDWR | O_SYNC | O_CLOEXEC);
-    if (fd < 0) {
-        return posix_error(env, errno);
+    for (size_t i = 0; i < ends.size; i += 4) {
+        memcpy(&w, ends.data + i, 4);
+        if (!inside(w, 4, size)) {
+            return enif_make_badarg(env);
+        }
     }
-    void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    int e = errno;
-    close(fd);
-    if (base == MAP_FAILED) {
-        return posix_error(env, e);
-    }
-#endif
-    if (!base) {
-        return posix_error(env, EIO);
+    unsigned end_count = ends.size / sizeof(EndRegs);
+    uint32_t ev[2];
+    memcpy(ev, csrs.data + 4 * EV_PENDING, sizeof(ev));
+    if (end_count && (ev[0] == NONE || ev[1] == NONE)) {
+        return enif_make_badarg(env);
     }
 
     enif_rwlock_rwlock(attached);
-    unmap();
+    unmap(env);
+    ERL_NIF_TERM error;
+#ifdef EHLS_NERVES_MODEL
+    int fd = model_open();
+    void *base = model_memory(size);
+    if (!base) {
+        base = MAP_FAILED;
+    }
+#else
+    int fd = open(path, O_RDWR | O_SYNC | O_CLOEXEC | O_NONBLOCK);
+    void *base = fd < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#endif
+    if (base == MAP_FAILED) {
+        error = posix_error(env, errno);
+        if (fd >= 0) {
+            close(fd);
+        }
+        enif_rwlock_rwunlock(attached);
+        return error;
+    }
+    for (unsigned e = 0; e < end_count; e++) {
+        End *end = &dev.ends[e];
+        memcpy(&end->regs, ends.data + e * sizeof(EndRegs), sizeof(EndRegs));
+        end->page = page_new(e, &end->physical);
+        if (!end->page) {
+            error = errno == ENOMEM ? enif_make_tuple2(env, atom(env, "error"), enif_make_tuple2(env, atom(env, "huge_pages"), enif_make_uint(env, e)))
+                                    : posix_error(env, errno);
+            while (e--) {
+                page_free(dev.ends[e].page);
+            }
+#ifndef EHLS_NERVES_MODEL
+            munmap(base, size);
+#endif
+            close(fd);
+            memset(&dev, 0, sizeof(dev));
+            enif_rwlock_rwunlock(attached);
+            return error;
+        }
+    }
     dev.base = base;
     dev.size = size;
+    dev.end_count = end_count;
     memcpy(dev.csr, csrs.data, 4 * CSR_COUNT);
     memcpy(&dev.pipelines, csrs.data + 4 * CSR_COUNT, 4);
     memcpy(&dev.peek_stages, csrs.data + 4 * (CSR_COUNT + 1), 4);
+    if (end_count) {
+        dev.irq = enif_alloc_resource(irq_type, sizeof(*dev.irq));
+        *dev.irq = fd;
+    } else {
+        close(fd);
+    }
     dev.reg_count = regs.size / 4;
     dev.regs = enif_alloc(regs.size + 1);
     memcpy(dev.regs, regs.data, regs.size);
@@ -224,7 +395,7 @@ static ERL_NIF_TERM nif_detach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     (void) argc;
     (void) argv;
     enif_rwlock_rwlock(attached);
-    unmap();
+    unmap(env);
     enif_rwlock_rwunlock(attached);
     return atom(env, "ok");
 }
@@ -311,6 +482,169 @@ static ERL_NIF_TERM end_push(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     }
     put(PUSH, 1);
     return atom(env, "ok");
+}
+
+/* ---- the CPU ends ---- */
+
+/* The engine moves whole words and looks only at length's upper bits; the low 2 say how many bytes the last word does
+ * not use, for the circuit that packs the elements. */
+#define PAD(len) ((0u - (len)) & 3u)
+#define WHOLE(len) (((len) + 3u) & ~3u)
+
+static uint8_t *bytes_of(const End *end, const Transfer *t) { return end->page + t->half * HALF; }
+
+/* end->now, from its first word */
+static void engine_start(unsigned e)
+{
+    End *end = &dev.ends[e];
+    uint64_t at = end->physical + end->now.half * HALF;
+    bus_write(end->regs.enable, 0);
+    bus_write(end->regs.base, (uint32_t) at);
+    bus_write(end->regs.base_high, (uint32_t) (at >> 32));
+    bus_write(end->regs.length, WHOLE(end->now.len) | PAD(end->now.len));
+    /* the event of the transfer before, if it was cancelled just as it finished */
+    put(EV_PENDING, 1u << e);
+    bus_write(end->regs.enable, 1);
+}
+
+/* A transfer for end argv[0] of instance argv[1], message {argv[2], argv[3], _}: `input` its bytes, or none and `len` of
+ * its output. Started, or kept as the next one. */
+static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *input, size_t len)
+{
+    unsigned e, p;
+    if (!enif_get_uint(env, argv[0], &e) || e >= dev.end_count || !enif_get_uint(env, argv[1], &p) || p > 31
+        || !enif_is_atom(env, argv[2]) || !enif_is_atom(env, argv[3]) || len == 0 || len > HALF) {
+        return enif_make_badarg(env);
+    }
+    if (!dev.ends_on) {
+        return raise(env, "fpga_not_loaded");
+    }
+    End *end = &dev.ends[e];
+    Transfer t = { .busy = true, .output = !input, .name = argv[2], .tag = argv[3], .len = (uint32_t) len };
+    enif_self(env, &t.owner);
+    const char *answer = "ok";
+    enif_mutex_lock(end_locks[e]);
+    if (!(get(PIPE_ENABLE) & (1u << p))) {
+        answer = "stopped";
+    } else if (end->now.busy && (end->next.busy || (input && PAD(end->now.len) != PAD(t.len)))) {
+        /* (the two pads: as on AtomVM; the circuit itself takes the pad together with the last word) */
+        answer = "busy";
+    } else {
+        t.half = end->now.busy ? !end->now.half : 0;
+        if (input) {
+            memcpy(bytes_of(end, &t), input, len);
+            cache_clean(bytes_of(end, &t), WHOLE(t.len));
+        } else {
+            cache_drop(bytes_of(end, &t), WHOLE(t.len));
+        }
+        if (end->now.busy) {
+            end->next = t;
+        } else {
+            end->now = t;
+            engine_start(e);
+        }
+    }
+    enif_mutex_unlock(end_locks[e]);
+    return atom(env, answer);
+}
+
+static ERL_NIF_TERM end_send(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    ErlNifBinary b;
+    return enif_inspect_binary(env, argv[4], &b) ? transfer(env, argv, b.data, b.size) : enif_make_badarg(env);
+}
+
+static ERL_NIF_TERM end_request(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    unsigned n;
+    return enif_get_uint(env, argv[4], &n) ? transfer(env, argv, NULL, n) : enif_make_badarg(env);
+}
+
+static ERL_NIF_TERM end_cancel(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    unsigned e;
+    if (!enif_get_uint(env, argv[0], &e) || e >= dev.end_count) {
+        return enif_make_badarg(env);
+    }
+    End *end = &dev.ends[e];
+    enif_mutex_lock(end_locks[e]);
+    if (end->now.busy) {
+        bus_write(end->regs.enable, 0);
+        end->now.busy = end->next.busy = false;
+        settle();
+    }
+    enif_mutex_unlock(end_locks[e]);
+    return atom(env, "ok");
+}
+
+/* The end's transfer, if it has finished: the next one started, then the message to the process that asked. */
+static void finish(ErlNifEnv *env, unsigned e)
+{
+    End *end = &dev.ends[e];
+    enif_mutex_lock(end_locks[e]);
+    /* (cancelled and asked again since: the event is the old transfer's) */
+    if (end->now.busy && (bus_read(end->regs.finished) & 1)) {
+        Transfer done = end->now;
+        end->now = end->next;
+        end->next.busy = false;
+        if (end->now.busy) {
+            engine_start(e);
+        } else {
+            bus_write(end->regs.enable, 0);
+        }
+        ErlNifEnv *to = enif_alloc_env();
+        ERL_NIF_TERM value;
+        if (done.output) {
+            cache_refetch(bytes_of(end, &done), WHOLE(done.len));
+            memcpy(enif_make_new_binary(to, done.len, &value), bytes_of(end, &done), done.len);
+        } else {
+            value = atom(to, "sent");
+        }
+        enif_send(env, &done.owner, to, enif_make_tuple3(to, done.name, done.tag, value));
+        enif_free_env(to);
+    }
+    enif_mutex_unlock(end_locks[e]);
+}
+
+/* interrupt(): the transfers that have finished, then the interrupt again, once: {select, _, _, ready_input} to the
+ * calling process when it comes. The first call lets the ends work. */
+static ERL_NIF_TERM interrupt(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    (void) argv;
+    if (!dev.irq) {
+        return atom(env, "ok");    /* no end: nothing to wait for */
+    }
+    irq_seen(*dev.irq);
+    uint32_t bits = get(EV_PENDING);
+    put(EV_PENDING, bits);
+    for (unsigned e = 0; e < dev.end_count; e++) {
+        if (bits & (1u << e)) {
+            finish(env, e);
+        }
+    }
+    if (!dev.ends_on) {
+        put(EV_ENABLE, (1u << dev.end_count) - 1);
+        dev.ends_on = true;
+    }
+    if (!irq_unmask(*dev.irq)) {
+        return posix_error(env, errno);
+    }
+    return enif_select(env, *dev.irq, ERL_NIF_SELECT_READ, dev.irq, NULL, atom(env, "undefined")) < 0
+        ? enif_make_tuple2(env, atom(env, "error"), atom(env, "select")) : atom(env, "ok");
+}
+
+/* the bytes interrupt/0 may have to copy */
+static size_t outputs_waiting(void)
+{
+    size_t n = 0;
+    enif_rwlock_rlock(attached);
+    for (unsigned e = 0; e < dev.end_count; e++) {
+        enif_mutex_lock(end_locks[e]);
+        n += dev.ends[e].now.busy && dev.ends[e].now.output ? dev.ends[e].now.len : 0;
+        enif_mutex_unlock(end_locks[e]);
+    }
+    enif_rwlock_runlock(attached);
+    return n;
 }
 
 /* ---- states ---- */
@@ -449,11 +783,11 @@ static ERL_NIF_TERM memory_write(ErlNifEnv *env, const ERL_NIF_TERM argv[])
         return with_fpga(env, argv, name, whole);                                         \
     }
 
-/* `words`: how much this call has to move; a long one goes on on a dirty scheduler */
-#define NIF_LONG(name, whole, words)                                                      \
+/* `long_one`: this call has much to move, and goes on on a dirty scheduler */
+#define NIF_LONG(name, whole, long_one)                                                   \
     static ERL_NIF_TERM nif_##name(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])   \
     {                                                                                     \
-        if ((words) > LONG_WORDS && enif_thread_type() == ERL_NIF_THR_NORMAL_SCHEDULER) { \
+        if ((long_one) && enif_thread_type() == ERL_NIF_THR_NORMAL_SCHEDULER) { \
             return enif_schedule_nif(env, #name, ERL_NIF_DIRTY_JOB_IO_BOUND, nif_##name, argc, argv); \
         }                                                                                 \
         return with_fpga(env, argv, name, whole);                                         \
@@ -478,28 +812,43 @@ NIF(end_push, true)
 NIF(peek, true)
 NIF(reg_read, false)
 NIF(reg_write, false)
-NIF_LONG(mem_read, true, uint_of(env, argv[2]) * 3)
-NIF_LONG(memory_read, false, uint_of(env, argv[2]) / 4)
-NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4)
+NIF_LONG(mem_read, true, uint_of(env, argv[2]) * 3 > LONG_WORDS)
+NIF_LONG(memory_read, false, uint_of(env, argv[2]) / 4 > LONG_WORDS)
+NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4 > LONG_WORDS)
+NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
+NIF(end_request, false)
+NIF(end_cancel, false)
+NIF_LONG(interrupt, false, outputs_waiting() > LONG_COPY)
 
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
 {
-    (void) env;
     (void) priv;
     (void) info;
+    ErlNifResourceTypeInit irq_init = { .stop = irq_stop };
+    irq_type = enif_open_resource_type_x(env, "ehls_irq", &irq_init, ERL_NIF_RT_CREATE, NULL);
+    for (int e = 0; e < MAX_ENDS; e++) {
+        end_locks[e] = enif_mutex_create("ehls_end");
+        if (!end_locks[e]) {
+            return -1;
+        }
+    }
     attached = enif_rwlock_create("ehls_attached");
     sequence = enif_mutex_create("ehls_sequence");
-    return attached && sequence ? 0 : -1;
+    return irq_type && attached && sequence ? 0 : -1;
 }
 
 /* peek and pipe_enable may wait for a stage: up to 10,000 and 100,000 reads, so on dirty schedulers */
 static ErlNifFunc funcs[] = {
-    { "attach", 5, nif_attach, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "attach", 6, nif_attach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "detach", 0, nif_detach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "identifier", 1, nif_identifier, 0 },
     { "pipe_enable", 2, nif_pipe_enable, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "level_start", 3, nif_level_start, 0 },
     { "end_push", 3, nif_end_push, 0 },
+    { "end_send", 5, nif_end_send, 0 },
+    { "end_request", 5, nif_end_request, 0 },
+    { "end_cancel", 1, nif_end_cancel, 0 },
+    { "interrupt", 0, nif_interrupt, 0 },
     { "peek", 2, nif_peek, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "mem_read", 3, nif_mem_read, 0 },
     { "reg_read", 1, nif_reg_read, 0 },

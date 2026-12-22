@@ -6,7 +6,7 @@ defmodule EHLS.Runtime.Nerves do
 
       config :elixir_hls, soc: EHLS.SoC.LiteX, runtime: EHLS.Runtime.Nerves
 
-  What needs DMA or interrupts stops the build: an instance's output to the CPU, and events.
+  Events (`EHLS.PubSub`) are not there yet: they stop the build.
   """
   @behaviour EHLS.Runtime
 
@@ -26,19 +26,9 @@ defmodule EHLS.Runtime.Nerves do
   end
 
   defp supported!(hw) do
-    outputs =
-      for p <- json(hw, "pipelines.json"), e <- p["ends"] || [], e["dir"] == "out", do: "#{p["module"]}.#{p["name"]}"
-
     topics = for t <- json(hw, "topics.json"), do: t["name"]
 
-    if outputs != [],
-      do:
-        raise(
-          "ehls_nerves: an instance's output to the CPU needs DMA, which is not there yet: #{Enum.join(outputs, ", ")}"
-        )
-
-    if topics != [],
-      do: raise("ehls_nerves: events need interrupts, which are not there yet: #{Enum.join(topics, ", ")}")
+    if topics != [], do: raise("ehls_nerves: events are not there yet: #{Enum.join(topics, ", ")}")
   end
 
   defp json(hw, name) do

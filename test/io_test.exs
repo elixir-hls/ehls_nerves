@@ -10,11 +10,13 @@ defmodule EHLS.Nerves.IOTest do
     identifier: "test",
     identifier_at: 0x8000,
     sys_clk_hz: 100_000_000,
-    csrs: for(r <- 0..19, do: 4 * r),
+    csrs: for(r <- 0..21, do: 4 * r),
     pipelines: 4,
     peek_stages: 4,
     regs: [0x100, 0x104],
-    mems: [{0x1000, 0x4000, true}, {0x5000, 16, false}]
+    mems: [{0x1000, 0x4000, true}, {0x5000, 16, false}],
+    ends: [],
+    interrupt: nil
   }
 
   defp attach(map \\ @map), do: apply(IO, :attach, [~c"/dev/uio0" | Map.attach_args(map)])
@@ -37,7 +39,11 @@ defmodule EHLS.Nerves.IOTest do
           fn -> IO.reg_write(0, 1) end,
           fn -> IO.memory_read(0, 0, 4) end,
           fn -> IO.memory_write(0, 0, <<0::32>>) end,
-          fn -> IO.identifier(0x8000) end
+          fn -> IO.identifier(0x8000) end,
+          fn -> IO.end_send(0, 0, :a, :b, <<1>>) end,
+          fn -> IO.end_request(0, 0, :a, :b, 1) end,
+          fn -> IO.end_cancel(0) end,
+          fn -> IO.interrupt() end
         ],
         do: assert(catch_error(f.()) == :fpga_not_loaded)
   end
@@ -113,7 +119,7 @@ defmodule EHLS.Nerves.IOTest do
   end
 
   test "registers the SoC does not have: badarg" do
-    :ok = attach(%{@map | csrs: Enum.map(0..19, &if(&1 < 2, do: 4 * &1))})
+    :ok = attach(%{@map | csrs: Enum.map(0..21, &if(&1 < 2, do: 4 * &1))})
     assert IO.pipe_enable(0, false) == :ok
 
     for f <- [

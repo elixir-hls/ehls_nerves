@@ -22,7 +22,8 @@ tree overlay, and checks that the FPGA holds the design of that build. From then
 packages' functions work as on any runtime of Elixir HLS, from any process. Before that, and after it has stopped, they
 raise `:fpga_not_loaded`.
 
-The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` and a writable `/lib/firmware`.
+The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` and a writable `/lib/firmware`; for the DMA
+huge pages of 2 MiB (`HUGETLBFS`), one per input or output, and `/proc/self/pagemap` as root.
 
 ## What works
 
@@ -31,7 +32,7 @@ The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` an
 | instances: `:start`, `:stop`, state read by name, memories of a state | yes |
 | instances of levels, `EHLS.GPIO`, block packages' registers and memories | yes |
 | one element at a time to an instance's input | yes |
-| binaries to and from an instance (DMA) | not yet: an output stops the build, a binary to an input raises |
+| binaries to and from an instance (DMA), up to 1 MiB each | yes |
 | events (`EHLS.PubSub`) | not yet: stops the build |
 | `use EHLS, on: :nif` | not yet |
 
