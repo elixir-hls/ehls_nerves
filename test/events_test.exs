@@ -21,6 +21,7 @@ defmodule EHLS.Nerves.EventsTest do
     regs: [0x2C4, 0x2C8, 0x2CC, 0x2D0, 0x2C0],
     mems: [],
     ends: for(e <- 0..3, do: for(r <- 0..4, do: 0x300 + 0x20 * e + 4 * r)),
+    readers: [],
     interrupt: 1
   }
 

@@ -13,6 +13,8 @@ defmodule EHLS.Nerves.IO do
   A binary to or from an instance goes by DMA, without waiting: the message `{name, tag, value}` comes to the caller when
   it is over. An end takes two transfers, the one in progress and the next; one is at most #{1024 * 1024} bytes.
 
+  Data that circuits read by its name (`EHLS.Storage`) goes into huge pages of 2 MiB, at most 1 GiB for a name.
+
   Events come as messages, from `EHLS.Nerves.Events`.
   """
   @on_load :load_nif
@@ -27,7 +29,7 @@ defmodule EHLS.Nerves.IO do
   defp not_loaded, do: :erlang.nif_error({:nif_not_loaded, :persistent_term.get({__MODULE__, :not_loaded}, nil)})
 
   @doc false
-  def attach(_path, _size, _csrs, _regs, _mems, _ends), do: not_loaded()
+  def attach(_path, _size, _csrs, _regs, _mems, _ends, _readers), do: not_loaded()
   @doc false
   def detach, do: not_loaded()
   @doc false
@@ -71,6 +73,21 @@ defmodule EHLS.Nerves.IO do
 
   @doc "Cancels an end's transfers: no message follows (one sent before may be in the mailbox)."
   def end_cancel(_end), do: not_loaded()
+
+  @doc """
+  The data these `{reader, words of an element}` read, in place of what they had (`EHLS.Storage.load/2`): `:ok`, or
+  `{:error, reason}` with the old data kept, `:busy` when one of them is reading, `:too_large`, `{:huge_pages, _}`.
+  """
+  def storage_load(readers, binary) do
+    pages = div(byte_size(binary) + 0x1FFFFF, 0x200000)
+
+    if pages > 512,
+      do: {:error, :too_large},
+      else: EHLS.Nerves.HugePages.with_free(pages, fn -> storage_put(readers, binary) end)
+  end
+
+  @doc false
+  def storage_put(_readers, _binary), do: not_loaded()
 
   @doc false
   # EHLS.Nerves.Events', first once the design is the right one, which lets the ends work: the finished transfers' messages,

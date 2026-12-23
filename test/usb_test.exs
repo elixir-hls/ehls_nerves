@@ -17,6 +17,7 @@ defmodule EHLS.Nerves.USBTest do
     regs: [0x100, 0x2D4, 0x2D8, 0x104],
     mems: [],
     ends: [],
+    readers: [],
     interrupt: nil
   }
 

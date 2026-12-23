@@ -14,6 +14,9 @@
  * see the CPU's caches, so they are cleaned before it reads and invalidated after it has written. An end's lock is held
  * for everything done to it, the copy included.
  *
+ * Data the circuits read by themselves (storage_put, EHLS.Storage) is in pages of its own, whose numbers the readers' tables
+ * have. A page is given back only once no reader has it in its table and none is reading.
+ *
  * A USB device's bulk endpoints for engines in the FPGA (usb_take): Linux gives them away through /dev/ehls_usb, and stops the
  * engines by their registers when the file is closed. So the file is closed while the FPGA is there: detach/0 closes those open.
  */
@@ -48,6 +51,9 @@ enum {
 #define LONG_COPY (256u << 10)    /* more bytes than this: on a dirty scheduler (about 0.15 ms) */
 #define MAX_ENDS 31        /* an event bit each, and one for the events' queue */
 #define MAX_EVENTS 128     /* taken at one interrupt (about 0.5 ms); the queue raises it again for the others */
+#define MAX_READERS 32
+#define READER_PAGES 512   /* a reader's table (hls_litex_blocks.py StorageRead) */
+#define IDLE_US 100000     /* a circuit stopped has its words back long before */
 #define SETTLE_US 20       /* after a cancel: what the engine had asked for or handed over comes and goes within it */
 
 typedef struct {
@@ -58,6 +64,22 @@ typedef struct {
 typedef struct {
     uint32_t base, base_high, length, enable, finished;
 } EndRegs;
+
+/* what reads data by its name: its registers, the offsets as in EHLS.Nerves.Map's readers */
+typedef struct {
+    uint32_t page_index, page, size, hold, busy;
+} ReaderRegs;
+
+/* data for readers, shared by those of one name */
+typedef struct {
+    unsigned users, count;
+    struct { uint8_t *at; uint64_t physical; } pages[];
+} Data;
+
+typedef struct {
+    ReaderRegs regs;
+    Data *data;
+} Reader;
 
 typedef struct {
     bool busy, output;
@@ -85,6 +107,8 @@ static struct {
     unsigned mem_count;
     End ends[MAX_ENDS];
     unsigned end_count;
+    Reader readers[MAX_READERS];
+    unsigned reader_count;
     bool irq_on;    /* since the first interrupt/0: before it nothing is written, the design may be another */
     int *irq;    /* a resource: the uio device's file, readable once the interrupt has come */
 } dev;
@@ -92,6 +116,7 @@ static struct {
 static ErlNifRWLock *attached;
 static ErlNifMutex *sequence;
 static ErlNifMutex *end_locks[MAX_ENDS];
+static ErlNifMutex *storage_lock;
 static ErlNifResourceType *irq_type;
 
 /* endpoints given to engines: /dev/ehls_usb's file, -1 once they are given back, and of each the address and where its engine's
@@ -116,9 +141,8 @@ static inline void bus_write(uint32_t at, uint32_t v) { dev.base[at / 4] = v; }
 
 /* a page of one piece of physical memory: a huge page (EHLS.Nerves.FPGA has the kernel set some aside), its address from
  * /proc/self/pagemap (root only) */
-static uint8_t *page_new(unsigned end, uint64_t *physical)
+static uint8_t *page_new(uint64_t *physical)
 {
-    (void) end;
     uint8_t *p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE | MAP_LOCKED, -1, 0);
     if (p == MAP_FAILED) {
         return NULL;
@@ -272,6 +296,50 @@ static void taken_close(Taken *t)
     enif_release_resource(t);       /* usb_take's */
 }
 
+static void data_drop(Data *d)
+{
+    if (d && !--d->users) {
+        while (d->count) {
+            page_free(d->pages[--d->count].at);
+        }
+        enif_free(d);
+    }
+}
+
+/* whether it reads nothing any more, by then; with `hold` set it takes no further range */
+static bool reader_idle(const Reader *r, ErlNifTime wait_us)
+{
+    ErlNifTime until = enif_monotonic_time(ERL_NIF_USEC) + wait_us;
+    while (bus_read(r->regs.busy) & 1) {
+        if (enif_monotonic_time(ERL_NIF_USEC) >= until) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The circuits stopped, so that a range nobody takes the elements of ends too, and the tables empty. A reader that goes on all the
+ * same keeps its pages for good: they are not another's while it reads them. */
+static void readers_off(void)
+{
+    if (!dev.reader_count) {
+        return;
+    }
+    put(PIPE_ENABLE, 0);
+    for (unsigned n = 0; n < dev.reader_count; n++) {
+        bus_write(dev.readers[n].regs.hold, 1);
+    }
+    settle();
+    for (unsigned n = 0; n < dev.reader_count; n++) {
+        Reader *r = &dev.readers[n];
+        if (reader_idle(r, IDLE_US)) {
+            bus_write(r->regs.size, 0);
+            data_drop(r->data);
+        }
+        r->data = NULL;
+    }
+}
+
 /* the engines first: once their words have settled nothing writes to the pages any more */
 static void unmap(ErlNifEnv *env)
 {
@@ -289,6 +357,7 @@ static void unmap(ErlNifEnv *env)
             bus_write(dev.ends[e].regs.enable, 0);
         }
         settle();
+        readers_off();
     }
     for (unsigned e = 0; e < dev.end_count; e++) {
         page_free(dev.ends[e].page);
@@ -337,11 +406,12 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     (void) argc;
     char path[256];
     ErlNifUInt64 size;
-    ErlNifBinary csrs, regs, mems, ends;
+    ErlNifBinary csrs, regs, mems, ends, readers;
     if (enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1) <= 0 || !enif_get_uint64(env, argv[1], &size) || size == 0
         || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 4)
         || !words_of(env, argv[3], 4, &regs) || !words_of(env, argv[4], sizeof(Mem), &mems)
-        || !words_of(env, argv[5], sizeof(EndRegs), &ends) || ends.size / sizeof(EndRegs) > MAX_ENDS) {
+        || !words_of(env, argv[5], sizeof(EndRegs), &ends) || ends.size / sizeof(EndRegs) > MAX_ENDS
+        || !words_of(env, argv[6], sizeof(ReaderRegs), &readers) || readers.size / sizeof(ReaderRegs) > MAX_READERS) {
         return enif_make_badarg(env);
     }
     /* every address checked once here: the calls check numbers only */
@@ -367,6 +437,12 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     }
     for (size_t i = 0; i < ends.size; i += 4) {
         memcpy(&w, ends.data + i, 4);
+        if (!inside(w, 4, size)) {
+            return enif_make_badarg(env);
+        }
+    }
+    for (size_t i = 0; i < readers.size; i += 4) {
+        memcpy(&w, readers.data + i, 4);
         if (!inside(w, 4, size)) {
             return enif_make_badarg(env);
         }
@@ -409,7 +485,7 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     for (unsigned e = 0; e < end_count; e++) {
         End *end = &dev.ends[e];
         memcpy(&end->regs, ends.data + e * sizeof(EndRegs), sizeof(EndRegs));
-        end->page = page_new(e, &end->physical);
+        end->page = page_new(&end->physical);
         if (!end->page) {
             error = errno == ENOMEM ? enif_make_tuple2(env, atom(env, "error"), enif_make_tuple2(env, atom(env, "huge_pages"), enif_make_uint(env, e)))
                                     : posix_error(env, errno);
@@ -428,6 +504,10 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     dev.base = base;
     dev.size = size;
     dev.end_count = end_count;
+    dev.reader_count = readers.size / sizeof(ReaderRegs);
+    for (unsigned n = 0; n < dev.reader_count; n++) {
+        memcpy(&dev.readers[n].regs, readers.data + n * sizeof(ReaderRegs), sizeof(ReaderRegs));
+    }
     memcpy(dev.csr, csrs.data, 4 * CSR_COUNT);
     memcpy(&dev.pipelines, csrs.data + 4 * CSR_COUNT, 4);
     memcpy(&dev.peek_stages, csrs.data + 4 * (CSR_COUNT + 1), 4);
@@ -663,6 +743,77 @@ static void finish(ErlNifEnv *env, unsigned e)
         enif_free_env(to);
     }
     enif_mutex_unlock(end_locks[e]);
+}
+
+/* ---- data the circuits read by themselves ---- */
+
+/* storage_put([{Reader, WordsAnElement}], Binary) -> ok, {error, busy | too_large | Posix}: in place of what these readers had */
+static ERL_NIF_TERM storage_put(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    ErlNifBinary b;
+    unsigned readers[MAX_READERS], words[MAX_READERS], n = 0;
+    ERL_NIF_TERM list = argv[0], head;
+    if (!enif_inspect_binary(env, argv[1], &b)) {
+        return enif_make_badarg(env);
+    }
+    for (; enif_get_list_cell(env, list, &head, &list); n++) {
+        const ERL_NIF_TERM *t;
+        int arity;
+        if (n == MAX_READERS || !enif_get_tuple(env, head, &arity, &t) || arity != 2 || !enif_get_uint(env, t[0], &readers[n])
+            || readers[n] >= dev.reader_count || !enif_get_uint(env, t[1], &words[n]) || !words[n] || words[n] > MAX_WORDS
+            || b.size % (4 * words[n])) {
+            return enif_make_badarg(env);
+        }
+    }
+    if (!n || !enif_is_empty_list(env, list)) {
+        return enif_make_badarg(env);
+    }
+    if (!dev.irq_on) {
+        return raise(env, "fpga_not_loaded");
+    }
+    if (b.size > (size_t) READER_PAGES * PAGE) {
+        return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
+    }
+    unsigned count = (b.size + PAGE - 1) / PAGE;
+    Data *data = enif_alloc(sizeof(Data) + count * sizeof(data->pages[0]));
+    data->users = 1;
+    for (data->count = 0; data->count < count; data->count++) {
+        size_t from = (size_t) data->count * PAGE, len = b.size - from < PAGE ? b.size - from : PAGE;
+        uint8_t *at = page_new(&data->pages[data->count].physical);
+        if (!at) {
+            ERL_NIF_TERM error = posix_error(env, errno);
+            data_drop(data);
+            return error;
+        }
+        data->pages[data->count].at = at;
+        memcpy(at, b.data + from, len);
+        cache_clean(at, WHOLE(len));
+    }
+    enif_mutex_lock(storage_lock);
+    bool idle = true;
+    for (unsigned i = 0; i < n; i++) {
+        bus_write(dev.readers[readers[i]].regs.hold, 1);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        idle = idle && reader_idle(&dev.readers[readers[i]], 0);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        Reader *r = &dev.readers[readers[i]];
+        if (idle) {
+            for (unsigned p = 0; p < count; p++) {
+                bus_write(r->regs.page_index, p);
+                bus_write(r->regs.page, (uint32_t) (data->pages[p].physical / PAGE));
+            }
+            bus_write(r->regs.size, (uint32_t) (b.size / 4 / words[i]));
+            data_drop(r->data);
+            r->data = data;
+            data->users++;
+        }
+        bus_write(r->regs.hold, 0);
+    }
+    data_drop(data);
+    enif_mutex_unlock(storage_lock);
+    return idle ? atom(env, "ok") : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
 }
 
 /* The events in the FPGA's queue, oldest first: {Topic, Value, Us}, the value's word as it is and when it came on
@@ -1051,6 +1202,7 @@ NIF_LONG(memory_read, false, uint_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
 NIF(end_request, false)
+NIF(storage_put, false)
 NIF(end_cancel, false)
 NIF(usb_take, false)
 NIF(usb_run, false)
@@ -1073,12 +1225,13 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
     usb_lock = enif_mutex_create("ehls_usb");
     attached = enif_rwlock_create("ehls_attached");
     sequence = enif_mutex_create("ehls_sequence");
-    return irq_type && taken_type && usb_lock && attached && sequence ? 0 : -1;
+    storage_lock = enif_mutex_create("ehls_storage");
+    return irq_type && taken_type && usb_lock && storage_lock && attached && sequence ? 0 : -1;
 }
 
 /* peek and pipe_enable may wait for a stage: up to 10,000 and 100,000 reads, so on dirty schedulers */
 static ErlNifFunc funcs[] = {
-    { "attach", 6, nif_attach, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "attach", 7, nif_attach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "detach", 0, nif_detach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "identifier", 1, nif_identifier, 0 },
     { "pipe_enable", 2, nif_pipe_enable, ERL_NIF_DIRTY_JOB_IO_BOUND },
@@ -1086,6 +1239,7 @@ static ErlNifFunc funcs[] = {
     { "end_push", 3, nif_end_push, 0 },
     { "end_send", 5, nif_end_send, 0 },
     { "end_request", 5, nif_end_request, 0 },
+    { "storage_put", 2, nif_storage_put, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "end_cancel", 1, nif_end_cancel, 0 },
     { "interrupt", 0, nif_interrupt, 0 },
     { "usb_take", 6, nif_usb_take, ERL_NIF_DIRTY_JOB_IO_BOUND },

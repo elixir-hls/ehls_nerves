@@ -5,7 +5,7 @@ defmodule EHLS.Nerves.Map do
   circuit.
 
   `base` and `size` are the window the registers and memories are in (the uio device's), the other addresses offsets in it.
-  `ends` has the registers of each CPU end, `interrupt` the number of the circuits' interrupt among the SoC's (`nil`: none).
+  `ends` has the registers of each CPU end, `readers` those of what reads data by its name (`EHLS.Storage`), `interrupt` the number of the circuits' interrupt among the SoC's (`nil`: none).
   """
   @enforce_keys [
     :base,
@@ -19,11 +19,12 @@ defmodule EHLS.Nerves.Map do
     :regs,
     :mems,
     :ends,
+    :readers,
     :interrupt
   ]
   defstruct @enforce_keys
 
-  @version 3
+  @version 4
   @none 0xFFFFFFFF
   @page 4096
 
@@ -33,6 +34,8 @@ defmodule EHLS.Nerves.Map do
            ev_pending ev_enable events_level events_topic events_value events_time events_now events_pop)
   # a CPU end's, in the order of its EndRegs
   @end_regs ~w(base base_high length enable finished)
+  # those of what reads data by its name, in the order of its ReaderRegs
+  @reader_regs ~w(page_index page size hold busy)
 
   @doc false
   def csrs, do: @csrs
@@ -81,18 +84,19 @@ defmodule EHLS.Nerves.Map do
       peek_stages: csr["constants"]["hwstream_peek_stages"] || 0,
       regs: in_order!(numbered),
       mems: mems,
-      ends: ends(at),
+      ends: numbered(at, "end", @end_regs),
+      readers: numbered(at, "read", @reader_regs),
       interrupt: csr["constants"]["hwstream_interrupt"]
     }
   end
 
   # hwstream_end0_base, ... as many as there are
-  defp ends(at) do
+  defp numbered(at, what, [first | _] = regs) do
     Stream.from_index()
-    |> Stream.take_while(&at.("hwstream_end#{&1}_base"))
+    |> Stream.take_while(&at.("hwstream_#{what}#{&1}_#{first}"))
     |> Enum.map(fn n ->
-      for r <- @end_regs do
-        name = "hwstream_end#{n}_#{r}"
+      for r <- regs do
+        name = "hwstream_#{what}#{n}_#{r}"
         at.(name) || raise(ArgumentError, "ehls_map: the SoC has no register #{name}: no DMA to the memory of Linux?")
       end
     end)
@@ -126,7 +130,7 @@ defmodule EHLS.Nerves.Map do
   end
 
   @doc false
-  # what EHLS.Nerves.IO.attach/6 takes after the device's path
+  # what EHLS.Nerves.IO.attach/7 takes after the device's path
   def attach_args(%__MODULE__{} = m) do
     csrs =
       for o <- Enum.map(m.csrs, &(&1 || @none)) ++ [m.pipelines, m.peek_stages, m.sys_clk_hz, m.base],
@@ -139,6 +143,7 @@ defmodule EHLS.Nerves.Map do
       for {o, bytes, w} <- m.mems, into: <<>>, do: <<o::native-32, bytes::native-32, if(w, do: 1, else: 0)::native-32>>
 
     ends = for o <- List.flatten(m.ends), into: <<>>, do: <<o::native-32>>
-    [m.size, csrs, regs, mems, ends]
+    readers = for o <- List.flatten(m.readers), into: <<>>, do: <<o::native-32>>
+    [m.size, csrs, regs, mems, ends, readers]
   end
 end

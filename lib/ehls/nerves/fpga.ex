@@ -27,7 +27,7 @@ defmodule EHLS.Nerves.FPGA do
   """
   use GenServer
   require Logger
-  alias EHLS.Nerves.{Events, IO, Map}
+  alias EHLS.Nerves.{Events, HugePages, IO, Map}
 
   @overlay "/sys/kernel/config/device-tree/overlays/ehls"
   @firmware "/lib/firmware"
@@ -84,8 +84,10 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- expect(:overlay, Path.join(@overlay, "status"), "applied"),
          :ok <- expect(:fpga_manager, "/sys/class/fpga_manager/fpga0/state", "operating"),
          {:ok, dev} <- uio(map.base, 40),
-         :ok <- huge_pages(length(map.ends)),
-         :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
+         :ok <-
+           HugePages.with_free(length(map.ends), fn ->
+             step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)]))
+           end),
          :ok <- identified(map),
          {:ok, _} <- Events.start_link([]) do
       {:ok, map}
@@ -100,18 +102,6 @@ defmodule EHLS.Nerves.FPGA do
       {:ok, s} -> if String.trim(s) == value, do: :ok, else: {:error, {what, String.trim(s), dmesg()}}
       {:error, why} -> {:error, {what, why}}
     end
-  end
-
-  # the free ones made up to n
-  defp huge_pages(0), do: :ok
-
-  defp huge_pages(n) do
-    dir = "/sys/kernel/mm/hugepages/hugepages-2048kB"
-    count = fn name -> Path.join(dir, name) |> File.read!() |> String.trim() |> String.to_integer() end
-    missing = n - count.("free_hugepages")
-    if missing > 0, do: File.write!(Path.join(dir, "nr_hugepages"), "#{count.("nr_hugepages") + missing}")
-    free = count.("free_hugepages")
-    if free >= n, do: :ok, else: {:error, {:huge_pages, needed: n, free: free}}
   end
 
   defp identified(map) do
