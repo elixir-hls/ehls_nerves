@@ -109,7 +109,7 @@ static struct {
     unsigned end_count;
     Reader readers[MAX_READERS];
     unsigned reader_count;
-    bool irq_on;    /* since the first interrupt/0: before it nothing is written, the design may be another */
+    bool checked;    /* since the first interrupt/0: before it nothing is written, the design may be another */
     int *irq;    /* a resource: the uio device's file, readable once the interrupt has come */
 } dev;
 
@@ -351,8 +351,10 @@ static void unmap(ErlNifEnv *env)
         taken_close(taken_list);
     }
     enif_mutex_unlock(usb_lock);
-    if (dev.irq_on) {
-        put(EV_ENABLE, 0);
+    if (dev.checked) {
+        if (dev.irq) {
+            put(EV_ENABLE, 0);
+        }
         for (unsigned e = 0; e < dev.end_count; e++) {
             bus_write(dev.ends[e].regs.enable, 0);
         }
@@ -655,7 +657,7 @@ static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const ui
         || !enif_is_atom(env, argv[2]) || !enif_is_atom(env, argv[3]) || len == 0 || len > HALF) {
         return enif_make_badarg(env);
     }
-    if (!dev.irq_on) {
+    if (!dev.checked) {
         return raise(env, "fpga_not_loaded");
     }
     End *end = &dev.ends[e];
@@ -747,48 +749,35 @@ static void finish(ErlNifEnv *env, unsigned e)
 
 /* ---- data the circuits read by themselves ---- */
 
-/* storage_put([{Reader, WordsAnElement}], Binary) -> ok, {error, busy | too_large | Posix}: in place of what these readers had */
-static ERL_NIF_TERM storage_put(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+/* the readers of argv[0], [{Reader, WordsAnElement}], each with whole elements in argv[1]'s bytes; if not, `answer` says why */
+static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t size, unsigned *readers, unsigned *words, unsigned *n, ERL_NIF_TERM *answer)
 {
-    ErlNifBinary b;
-    unsigned readers[MAX_READERS], words[MAX_READERS], n = 0;
     ERL_NIF_TERM list = argv[0], head;
-    if (!enif_inspect_binary(env, argv[1], &b)) {
-        return enif_make_badarg(env);
+    if (!dev.base || !dev.checked) {
+        *answer = raise(env, "fpga_not_loaded");
+        return false;
     }
-    for (; enif_get_list_cell(env, list, &head, &list); n++) {
+    for (*n = 0; enif_get_list_cell(env, list, &head, &list); (*n)++) {
         const ERL_NIF_TERM *t;
         int arity;
-        if (n == MAX_READERS || !enif_get_tuple(env, head, &arity, &t) || arity != 2 || !enif_get_uint(env, t[0], &readers[n])
-            || readers[n] >= dev.reader_count || !enif_get_uint(env, t[1], &words[n]) || !words[n] || words[n] > MAX_WORDS
-            || b.size % (4 * words[n])) {
-            return enif_make_badarg(env);
+        unsigned i = *n;
+        if (i == MAX_READERS || !enif_get_tuple(env, head, &arity, &t) || arity != 2 || !enif_get_uint(env, t[0], &readers[i])
+            || readers[i] >= dev.reader_count || !enif_get_uint(env, t[1], &words[i]) || !words[i] || words[i] > MAX_WORDS
+            || size % (4 * words[i])) {
+            *n = 0;
+            break;
         }
     }
-    if (!n || !enif_is_empty_list(env, list)) {
-        return enif_make_badarg(env);
+    if (!*n || !enif_is_empty_list(env, list)) {
+        *answer = enif_make_badarg(env);
+        return false;
     }
-    if (!dev.irq_on) {
-        return raise(env, "fpga_not_loaded");
-    }
-    if (b.size > (size_t) READER_PAGES * PAGE) {
-        return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
-    }
-    unsigned count = (b.size + PAGE - 1) / PAGE;
-    Data *data = enif_alloc(sizeof(Data) + count * sizeof(data->pages[0]));
-    data->users = 1;
-    for (data->count = 0; data->count < count; data->count++) {
-        size_t from = (size_t) data->count * PAGE, len = b.size - from < PAGE ? b.size - from : PAGE;
-        uint8_t *at = page_new(&data->pages[data->count].physical);
-        if (!at) {
-            ERL_NIF_TERM error = posix_error(env, errno);
-            data_drop(data);
-            return error;
-        }
-        data->pages[data->count].at = at;
-        memcpy(at, b.data + from, len);
-        cache_clean(at, WHOLE(len));
-    }
+    return true;
+}
+
+/* with `attached`: the data to its readers, if none of them reads now */
+static bool storage_give(Data *data, size_t size, const unsigned *readers, const unsigned *words, unsigned n)
+{
     enif_mutex_lock(storage_lock);
     bool idle = true;
     for (unsigned i = 0; i < n; i++) {
@@ -800,11 +789,11 @@ static ERL_NIF_TERM storage_put(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     for (unsigned i = 0; i < n; i++) {
         Reader *r = &dev.readers[readers[i]];
         if (idle) {
-            for (unsigned p = 0; p < count; p++) {
+            for (unsigned p = 0; p < data->count; p++) {
                 bus_write(r->regs.page_index, p);
                 bus_write(r->regs.page, (uint32_t) (data->pages[p].physical / PAGE));
             }
-            bus_write(r->regs.size, (uint32_t) (b.size / 4 / words[i]));
+            bus_write(r->regs.size, (uint32_t) (size / 4 / words[i]));
             data_drop(r->data);
             r->data = data;
             data->users++;
@@ -813,7 +802,53 @@ static ERL_NIF_TERM storage_put(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     }
     data_drop(data);
     enif_mutex_unlock(storage_lock);
-    return idle ? atom(env, "ok") : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
+    return idle;
+}
+
+/* storage_put([{Reader, WordsAnElement}], Binary) -> ok, {error, busy | too_large | Posix}: in place of what these readers had.
+ * The copy, long, without `attached`: a detach that waits for it would have every other call wait too. */
+static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    ErlNifBinary b;
+    unsigned readers[MAX_READERS], words[MAX_READERS], n;
+    if (!enif_inspect_binary(env, argv[1], &b)) {
+        return enif_make_badarg(env);
+    }
+    enif_rwlock_rlock(attached);
+    ERL_NIF_TERM answer;
+    bool good = storage_readers(env, argv, b.size, readers, words, &n, &answer);
+    enif_rwlock_runlock(attached);
+    if (!good) {
+        return answer;
+    }
+    if (b.size > (size_t) READER_PAGES * PAGE) {
+        return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
+    }
+    unsigned count = (b.size + PAGE - 1) / PAGE;
+    Data *data = enif_alloc(sizeof(Data) + count * sizeof(data->pages[0]));
+    data->users = 1;
+    for (data->count = 0; data->count < count; data->count++) {
+        size_t from = (size_t) data->count * PAGE, len = b.size - from < PAGE ? b.size - from : PAGE;
+        uint8_t *at = page_new(&data->pages[data->count].physical);
+        if (!at) {
+            answer = posix_error(env, errno);
+            data_drop(data);
+            return answer;
+        }
+        data->pages[data->count].at = at;
+        memcpy(at, b.data + from, len);
+        cache_clean(at, WHOLE(len));
+    }
+    /* (another FPGA may be there since) */
+    enif_rwlock_rlock(attached);
+    if (!storage_readers(env, argv, b.size, readers, words, &n, &answer)) {
+        data_drop(data);
+    } else {
+        answer = storage_give(data, b.size, readers, words, n) ? atom(env, "ok") : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
+    }
+    enif_rwlock_runlock(attached);
+    return answer;
 }
 
 /* The events in the FPGA's queue, oldest first: {Topic, Value, Us}, the value's word as it is and when it came on
@@ -860,6 +895,7 @@ static ERL_NIF_TERM interrupt(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 {
     (void) argv;
     if (!dev.irq) {
+        dev.checked = true;
         return enif_make_tuple2(env, atom(env, "ok"), enif_make_list(env, 0));    /* no source: nothing to wait for */
     }
     irq_seen(*dev.irq);
@@ -871,10 +907,10 @@ static ERL_NIF_TERM interrupt(ErlNifEnv *env, const ERL_NIF_TERM argv[])
         }
     }
     ERL_NIF_TERM events = has(EVENTS_LEVEL) ? events_take(env) : enif_make_list(env, 0);
-    if (!dev.irq_on) {
+    if (!dev.checked) {
         /* a bit per end, then the queue's, set for as long as an event is in it */
         put(EV_ENABLE, ((1u << dev.end_count) - 1) | (has(EVENTS_LEVEL) ? 1u << dev.end_count : 0));
-        dev.irq_on = true;
+        dev.checked = true;
     }
     if (!irq_unmask(*dev.irq)) {
         return posix_error(env, errno);
@@ -1202,7 +1238,6 @@ NIF_LONG(memory_read, false, uint_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
 NIF(end_request, false)
-NIF(storage_put, false)
 NIF(end_cancel, false)
 NIF(usb_take, false)
 NIF(usb_run, false)

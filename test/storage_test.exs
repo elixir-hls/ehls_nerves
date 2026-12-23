@@ -135,6 +135,43 @@ defmodule EHLS.Nerves.StorageTest do
     end
   end
 
+  test "circuits with no CPU end and no events" do
+    :ok = attach(%{@map | csrs: Enum.map(@map.csrs, &if(&1 < 80, do: &1)), interrupt: nil})
+    data = :crypto.strong_rand_bytes(400)
+    assert IO.storage_load([{0, 1}], data) == :ok
+    same(0, data)
+  end
+
+  test "the FPGA taken out and put back while others load: nothing lost, nothing given to the wrong one" do
+    loads =
+      for i <- 1..2 do
+        Task.async(fn ->
+          for _ <- 1..60 do
+            try do
+              IO.storage_load([{i - 1, 1}], :binary.copy(<<i>>, 2 * @page))
+            rescue
+              e in ErlangError -> e.original
+            end
+          end
+        end)
+      end
+
+    for _ <- 1..60 do
+      IO.detach()
+      :ok = attach()
+    end
+
+    assert loads
+           |> Task.await_many(30_000)
+           |> List.flatten()
+           |> Enum.uniq()
+           |> Enum.all?(&(&1 in [:ok, :fpga_not_loaded, {:error, :enomem}]))
+
+    # every page is there
+    assert IO.storage_load([{0, 1}, {1, 1}], "") == :ok
+    assert IO.storage_load([{0, 1}], :binary.copy(<<7>>, 7 * @page)) == :ok
+  end
+
   test "several processes loading at once: each time one's data as a whole" do
     datas = for i <- 1..4, do: :binary.copy(<<i>>, 4 * 1000)
 
