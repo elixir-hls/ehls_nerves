@@ -6,11 +6,11 @@ ifeq ($(EHLS_NERVES_MODEL),1)
 MODEL = -DEHLS_NERVES_MODEL
 endif
 
-all: $(PRIV)/ehls_nerves.so
+all: $(PRIV)/ehls_nerves.so $(PRIV)/ehls_usbfs.so
 
-$(PRIV)/ehls_nerves.so: c_src/ehls_nerves.c c_src/model.h Makefile
+$(PRIV)/%.so: c_src/%.c $(wildcard c_src/*.h) Makefile
 	mkdir -p $(PRIV)
 	$(CC) $(CFLAGS) $(MODEL) -O2 -fPIC -shared -std=gnu11 -Wall -Wextra -I$(ERTS_INCLUDE_DIR) $(LDFLAGS) -o $@ $<
 
 clean:
-	rm -f $(PRIV)/ehls_nerves.so
+	rm -f $(PRIV)/ehls_nerves.so $(PRIV)/ehls_usbfs.so

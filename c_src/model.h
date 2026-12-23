@@ -12,6 +12,9 @@
  *
  * The queue of events: a write to MODEL_EVENT is an event of the topic in MODEL_TOPIC, which came MODEL_AGO cycles before.
  * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
+ *
+ * USB: device 9 of bus 1 has a bulk endpoint, given away as /dev/ehls_usb does. Its giving back writes 0 to the engine's register
+ * and counts in MODEL_GIVEN_BACK, over all attaches.
  */
 #include <pthread.h>
 #include <sched.h>
@@ -25,6 +28,7 @@ static struct {
 } model;
 
 static uint32_t model_words[1 << 16];
+static uint32_t model_given_back;
 
 #define MODEL_ENDS 4
 #define MODEL_END(e) ((0x300 + 0x20 * (e)) / 4)
@@ -34,6 +38,7 @@ static uint32_t model_words[1 << 16];
 #define MODEL_AGO (0x2CC / 4)
 #define MODEL_ENDS_BIT (0x2D0 / 4)
 #define MODEL_QUEUE 256
+#define MODEL_GIVEN_BACK (0x2D4 / 4)
 
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -224,6 +229,7 @@ static void *model_memory(size_t size)
     memset(&model, 0, sizeof(model));
     memset(model_words, 0, sizeof(model_words));
     model_words[PIPE_ENABLE] = 0xFFFFFFFF;
+    model_words[MODEL_GIVEN_BACK] = model_given_back;
     return size <= sizeof(model_words) ? model_words : NULL;
 }
 
@@ -281,4 +287,39 @@ static void bus_write(uint32_t at, uint32_t v)
         model.push_count++;
         break;
     }
+}
+
+static struct { bool open; uint64_t stop; } model_usb;
+
+static int usb_open(struct ehls_usb_take *t)
+{
+    if (t->bus != 1 || t->device != 9 || t->endpoint != 0x81) {
+        errno = ENODEV;
+        return -1;
+    }
+    if (model_usb.open) {
+        errno = EBUSY;
+        return -1;
+    }
+    model_usb.open = true;
+    model_usb.stop = t->stop;
+    t->transfer_ring = 0x804061000;
+    t->event_ring = 0x800970000;
+    t->buffer = 0x41740000;
+    t->doorbell = 0xfe2004f0;
+    t->interrupter = 0xfe200480;
+    t->doorbell_value = 3;
+    t->interrupter_number = 1;
+    t->event_trbs = 256;
+    return 1000;
+}
+
+static void usb_close(int fd)
+{
+    if (fd != 1000 || !model_usb.open || !dev.base) {
+        abort();    /* given back twice, or after the FPGA */
+    }
+    model_usb.open = false;
+    bus_write((uint32_t) (model_usb.stop - dev.physical), 0);
+    model_words[MODEL_GIVEN_BACK] = ++model_given_back;
 }

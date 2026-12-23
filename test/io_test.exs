@@ -43,7 +43,8 @@ defmodule EHLS.Nerves.IOTest do
           fn -> IO.end_send(0, 0, :a, :b, <<1>>) end,
           fn -> IO.end_request(0, 0, :a, :b, 1) end,
           fn -> IO.end_cancel(0) end,
-          fn -> IO.interrupt() end
+          fn -> IO.interrupt() end,
+          fn -> IO.usb_take(1, 9, 0, 0x81, 16, 16384, 0) end
         ],
         do: assert(catch_error(f.()) == :fpga_not_loaded)
   end
