@@ -35,6 +35,34 @@ defmodule EHLS.Nerves.StorageTest do
     with {:ok, []} <- IO.interrupt(), do: :ok
   end
 
+  # what came back is the data, and nobody keeps it; pages a process had come back a little after it
+  defp load(readers, data, tries \\ 20) do
+    answer =
+      Task.async(fn ->
+        try do
+          case IO.storage_load(readers, data) do
+            {:ok, there} -> if(there == data, do: :ok, else: :wrong)
+            error -> error
+          end
+        catch
+          :error, reason -> {:raised, reason}
+        end
+      end)
+      |> Task.await()
+
+    case answer do
+      {:error, :enomem} when tries > 0 ->
+        Process.sleep(5)
+        load(readers, data, tries - 1)
+
+      {:raised, reason} ->
+        :erlang.error(reason)
+
+      answer ->
+        answer
+    end
+  end
+
   defp word(reader, at) do
     IO.reg_write(0, Bitwise.bsl(reader, 28) + at)
     IO.reg_read(1)
@@ -51,39 +79,39 @@ defmodule EHLS.Nerves.StorageTest do
   test "read by the circuit as it was loaded, over its pages; other data in its place" do
     for n <- [4, 400, @page - 4, @page, @page + 4, 3 * @page + 1000] do
       data = :crypto.strong_rand_bytes(n)
-      assert IO.storage_load([{0, 1}], data) == :ok
+      assert load([{0, 4}], data) == :ok
       assert IO.reg_read(@hold) == 0
       same(0, data)
     end
 
-    assert IO.storage_load([{0, 1}], "") == :ok
+    assert load([{0, 4}], "") == :ok
     assert word(0, 0) == 0
   end
 
   test "two readers of one name share the pages; the size is in each one's elements" do
     # 5 of the model's 8 pages: a copy for each would not fit
     data = :crypto.strong_rand_bytes(5 * @page)
-    assert IO.storage_load([{0, 1}, {1, 1}], data) == :ok
+    assert load([{0, 4}, {1, 4}], data) == :ok
     same(0, data)
     same(1, data)
     # one of them with data of its own: the other keeps the pages
     other = :crypto.strong_rand_bytes(48)
-    assert IO.storage_load([{0, 1}], other) == :ok
+    assert load([{0, 4}], other) == :ok
     same(0, other)
     same(1, data)
     # nobody has the 5 pages any more
-    assert IO.storage_load([{1, 1}], other) == :ok
-    assert IO.storage_load([{0, 4}], :crypto.strong_rand_bytes(5 * @page)) == :ok
+    assert load([{1, 4}], other) == :ok
+    assert load([{0, 16}], :crypto.strong_rand_bytes(5 * @page)) == :ok
     assert IO.reg_read(@size) == div(5 * @page, 16)
   end
 
   test "while one of them reads: busy, the old data kept, ranges taken again, no page lost" do
     data = :crypto.strong_rand_bytes(3 * @page)
-    assert IO.storage_load([{0, 1}, {1, 1}], data) == :ok
+    assert load([{0, 4}, {1, 4}], data) == :ok
 
     for busy <- [@busy, @busy1], _ <- 1..4 do
       IO.reg_write(busy, 1)
-      assert IO.storage_load([{0, 1}, {1, 1}], :crypto.strong_rand_bytes(3 * @page)) == {:error, :busy}
+      assert load([{0, 4}, {1, 4}], :crypto.strong_rand_bytes(3 * @page)) == {:error, :busy}
       IO.reg_write(busy, 0)
     end
 
@@ -94,51 +122,63 @@ defmodule EHLS.Nerves.StorageTest do
 
   test "no memory for it: the old data kept, and the pages there were given back" do
     data = :crypto.strong_rand_bytes(2 * @page)
-    assert IO.storage_load([{0, 1}], data) == :ok
-    for _ <- 1..3, do: assert({:error, _} = IO.storage_load([{0, 1}], :binary.copy(<<0>>, 7 * @page)))
+    assert load([{0, 4}], data) == :ok
+    for _ <- 1..3, do: assert({:error, _} = load([{0, 4}], :binary.copy(<<0>>, 7 * @page)))
     same(0, data)
-    assert IO.storage_load([{0, 1}], :crypto.strong_rand_bytes(5 * @page)) == :ok
+    assert load([{0, 4}], :crypto.strong_rand_bytes(5 * @page)) == :ok
   end
 
   test "detached while a circuit goes on reading: its page is kept, not given to others" do
-    assert IO.storage_load([{0, 1}], <<1, 2, 3, 4>>) == :ok
+    assert load([{0, 4}], <<1, 2, 3, 4>>) == :ok
     IO.reg_write(@busy, 1)
     IO.detach()
     :ok = attach()
     # the 7 others
-    assert {:error, _} = IO.storage_load([{0, 1}], :binary.copy(<<7>>, 8 * @page))
-    assert IO.storage_load([{0, 1}], :binary.copy(<<7>>, 7 * @page)) == :ok
+    assert {:error, _} = load([{0, 4}], :binary.copy(<<7>>, 8 * @page))
+    assert load([{0, 4}], :binary.copy(<<7>>, 7 * @page)) == :ok
   end
 
   test "detached: the pages are given back" do
     all = :binary.copy(<<7>>, 7 * @page)
 
     for _ <- 1..3 do
-      assert IO.storage_load([{0, 1}, {1, 1}], all) == :ok
+      assert load([{0, 4}, {1, 4}], all) == :ok
       IO.detach()
-      assert catch_error(IO.storage_load([{0, 1}], all)) == :fpga_not_loaded
+      assert catch_error(load([{0, 4}], all)) == :fpga_not_loaded
       :ok = attach()
     end
+  end
+
+  test "the binary given back is the memory: it stays as it was, whatever comes after" do
+    data = :crypto.strong_rand_bytes(@page + 12)
+    {:ok, there} = IO.storage_load([{0, 4}], data)
+    assert load([{0, 4}], <<1, 2, 3, 4>>) == :ok
+    IO.detach()
+    assert there == data
+    :ok = attach()
+    # its 2 pages are not free, one is lost to another test
+    assert load([{0, 4}], :binary.copy(<<7>>, 7 * @page)) == {:error, :enomem}
+    assert byte_size(there) == byte_size(data)
   end
 
   test "readers and sizes that are none" do
     for {readers, data} <- [
           {[], <<0::32>>},
-          {[{2, 1}], <<0::32>>},
+          {[{2, 4}], <<0::32>>},
           {[{0, 0}], <<0::32>>},
-          {[{0, 1}], <<0::24>>},
-          {[{0, 1}, {1, 3}], <<0::64>>},
+          {[{0, 4}], <<0::24>>},
+          {[{0, 4}, {1, 12}], <<0::64>>},
           {[0], <<0::32>>},
           {:model, <<0::32>>}
         ] do
-      assert_raise ArgumentError, fn -> IO.storage_load(readers, data) end
+      assert_raise ArgumentError, fn -> load(readers, data) end
     end
   end
 
   test "circuits with no CPU end and no events" do
     :ok = attach(%{@map | csrs: Enum.map(@map.csrs, &if(&1 < 80, do: &1)), interrupt: nil})
     data = :crypto.strong_rand_bytes(400)
-    assert IO.storage_load([{0, 1}], data) == :ok
+    assert load([{0, 4}], data) == :ok
     same(0, data)
   end
 
@@ -148,7 +188,7 @@ defmodule EHLS.Nerves.StorageTest do
         Task.async(fn ->
           for _ <- 1..60 do
             try do
-              IO.storage_load([{i - 1, 1}], :binary.copy(<<i>>, 2 * @page))
+              load([{i - 1, 4}], :binary.copy(<<i>>, 2 * @page))
             rescue
               e in ErlangError -> e.original
             end
@@ -168,8 +208,8 @@ defmodule EHLS.Nerves.StorageTest do
            |> Enum.all?(&(&1 in [:ok, :fpga_not_loaded, {:error, :enomem}]))
 
     # every page is there
-    assert IO.storage_load([{0, 1}, {1, 1}], "") == :ok
-    assert IO.storage_load([{0, 1}], :binary.copy(<<7>>, 7 * @page)) == :ok
+    assert load([{0, 4}, {1, 4}], "") == :ok
+    assert load([{0, 4}], :binary.copy(<<7>>, 7 * @page)) == :ok
   end
 
   test "several processes loading at once: each time one's data as a whole" do
@@ -177,7 +217,7 @@ defmodule EHLS.Nerves.StorageTest do
 
     datas
     |> Enum.map(fn d ->
-      Task.async(fn -> for _ <- 1..100, do: assert(IO.storage_load([{0, 1}, {1, 1}], d) == :ok) end)
+      Task.async(fn -> for _ <- 1..100, do: assert(load([{0, 4}, {1, 4}], d) == :ok) end)
     end)
     |> Task.await_many(30_000)
 

@@ -75,16 +75,11 @@ defmodule EHLS.Nerves.IO do
   def end_cancel(_end), do: not_loaded()
 
   @doc """
-  The data these `{reader, words of an element}` read, in place of what they had (`EHLS.Storage.load/2`): `:ok`, or
-  `{:error, reason}` with the old data kept, `:busy` when one of them is reading, `:too_large`, `{:huge_pages, _}`.
+  The data these `{reader, bytes of an element}` read, in place of what they had (`EHLS.Storage.load/3`): `{:ok, binary}`, the
+  data in the very memory they read, or `{:error, reason}` with the old data kept: `:busy` when one of them is reading, `:too_large`,
+  `:enomem`. The memory is given back once no reader has it and no process the binary.
   """
-  def storage_load(readers, binary) do
-    pages = div(byte_size(binary) + 0x1FFFFF, 0x200000)
-
-    if pages > 512,
-      do: {:error, :too_large},
-      else: EHLS.Nerves.HugePages.with_free(pages, fn -> storage_put(readers, binary) end)
-  end
+  def storage_load(readers, binary), do: storage_put(readers, binary)
 
   @doc false
   def storage_put(_readers, _binary), do: not_loaded()

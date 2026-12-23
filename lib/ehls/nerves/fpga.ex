@@ -18,16 +18,15 @@ defmodule EHLS.Nerves.FPGA do
   then attaches it for `EHLS.Nerves.IO`. Nothing touches the FPGA before: an access while it is not configured can hang the
   CPU.
 
-  Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The process has the
-  kernel set aside as many as are missing, which can fail when the memory is fragmented (`{:huge_pages, _}`); they stay set
-  aside when it stops, so that it can start again. The circuits' interrupt goes to
+  Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The kernel
+  makes them on demand, which can fail when the memory is fragmented (`{:huge_pages, _}`). The circuits' interrupt goes to
   `EHLS.Nerves.Events`, which this process starts and stops.
 
   One per system. dfx-mgr must not run beside it: both load the FPGA.
   """
   use GenServer
   require Logger
-  alias EHLS.Nerves.{Events, HugePages, IO, Map}
+  alias EHLS.Nerves.{Events, IO, Map}
 
   @overlay "/sys/kernel/config/device-tree/overlays/ehls"
   @firmware "/lib/firmware"
@@ -84,10 +83,8 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- expect(:overlay, Path.join(@overlay, "status"), "applied"),
          :ok <- expect(:fpga_manager, "/sys/class/fpga_manager/fpga0/state", "operating"),
          {:ok, dev} <- uio(map.base, 40),
-         :ok <-
-           HugePages.with_free(length(map.ends), fn ->
-             step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)]))
-           end),
+         :ok <- huge_pages(),
+         :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
          :ok <- identified(map),
          {:ok, _} <- Events.start_link([]) do
       {:ok, map}
@@ -101,6 +98,14 @@ defmodule EHLS.Nerves.FPGA do
     case File.read(path) do
       {:ok, s} -> if String.trim(s) == value, do: :ok, else: {:error, {what, String.trim(s), dmesg()}}
       {:error, why} -> {:error, {what, why}}
+    end
+  end
+
+  # Linux may make huge pages of 2 MiB on demand, up to as many as this; it takes them back once they are not used
+  defp huge_pages do
+    case File.write("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages", "4096") do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:huge_pages, reason}}
     end
   end
 

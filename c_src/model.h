@@ -87,32 +87,40 @@ static int model_open(void)
 }
 
 /* an address above 4 GB, another 4 GB for each page */
-static uint8_t *page_new(uint64_t *physical)
+static uint8_t *pages_new(unsigned count, uint64_t *physical)
 {
-    uint8_t *page = NULL;
+    uint8_t *at = NULL;
+    unsigned free_ones = 0, n = 0;
     pthread_mutex_lock(&model_lock);
-    for (unsigned p = 0; p < MODEL_PAGES && !page; p++) {
-        if (!dma.page[p]) {
-            *physical = (uint64_t) (8 + p) << 32 | 0x600000;
-            dma.memory[p] = calloc(1, PAGE);
-            page = dma.page[p] = calloc(1, PAGE);
+    for (unsigned p = 0; p < MODEL_PAGES; p++) {
+        free_ones += !dma.page[p];
+    }
+    if (count <= free_ones) {
+        at = calloc(count, PAGE);
+        /* from the last: pages in a row here are not so there */
+        for (int p = MODEL_PAGES - 1; p >= 0 && n < count; p--) {
+            if (!dma.page[p]) {
+                physical[n] = (uint64_t) (8 + p) << 32 | 0x600000;
+                dma.memory[p] = calloc(1, PAGE);
+                dma.page[p] = at + (size_t) n++ * PAGE;
+            }
         }
     }
     pthread_mutex_unlock(&model_lock);
     errno = ENOMEM;
-    return page;
+    return at;
 }
 
-static void page_free(uint8_t *p)
+static void pages_free(uint8_t *at, unsigned count)
 {
     pthread_mutex_lock(&model_lock);
     for (int e = 0; e < MODEL_PAGES; e++) {
-        if (dma.page[e] == p) {
+        if (dma.page[e] && dma.page[e] >= at && dma.page[e] < at + (size_t) count * PAGE) {
             free(dma.memory[e]);
-            free(p);
             dma.page[e] = NULL;
         }
     }
+    free(at);
     pthread_mutex_unlock(&model_lock);
 }
 
