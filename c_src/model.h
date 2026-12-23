@@ -39,6 +39,7 @@ static uint32_t model_given_back;
 #define MODEL_ENDS_BIT (0x2D0 / 4)
 #define MODEL_QUEUE 256
 #define MODEL_GIVEN_BACK (0x2D4 / 4)
+#define MODEL_UNPLUGGED (0x2D8 / 4)
 
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -289,7 +290,7 @@ static void bus_write(uint32_t at, uint32_t v)
     }
 }
 
-static struct { bool open; uint64_t stop; } model_usb;
+static struct { bool open; uint64_t run; } model_usb;
 
 static int usb_open(struct ehls_usb_take *t)
 {
@@ -302,7 +303,7 @@ static int usb_open(struct ehls_usb_take *t)
         return -1;
     }
     model_usb.open = true;
-    model_usb.stop = t->stop;
+    model_usb.run = t->run;
     t->transfer_ring = 0x804061000;
     t->event_ring = 0x800970000;
     t->buffer = 0x41740000;
@@ -314,12 +315,26 @@ static int usb_open(struct ehls_usb_take *t)
     return 1000;
 }
 
+/* the device is gone once MODEL_UNPLUGGED is set */
+static int usb_start(int fd)
+{
+    if (fd != 1000 || !model_usb.open) {
+        abort();
+    }
+    if (model_words[MODEL_UNPLUGGED]) {
+        errno = ENODEV;
+        return -1;
+    }
+    bus_write((uint32_t) (model_usb.run - dev.physical), 1);
+    return 0;
+}
+
 static void usb_close(int fd)
 {
     if (fd != 1000 || !model_usb.open || !dev.base) {
         abort();    /* given back twice, or after the FPGA */
     }
     model_usb.open = false;
-    bus_write((uint32_t) (model_usb.stop - dev.physical), 0);
+    bus_write((uint32_t) (model_usb.run - dev.physical), 0);
     model_words[MODEL_GIVEN_BACK] = ++model_given_back;
 }

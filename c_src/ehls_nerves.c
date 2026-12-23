@@ -179,6 +179,8 @@ static int usb_open(struct ehls_usb_take *t)
     }
     return fd;
 }
+/* the kernel starts the engine: only it knows that the endpoint is still there */
+static int usb_start(int fd) { return ioctl(fd, EHLS_USB_RUN); }
 /* (the kernel stops the engine first) */
 static void usb_close(int fd) { close(fd); }
 #endif
@@ -893,7 +895,7 @@ static ERL_NIF_TERM usb_take(ErlNifEnv *env, const ERL_NIF_TERM argv[])
         || !enif_get_uint(env, argv[5], &t.buffer_size) || !enif_get_uint(env, argv[6], &run) || run >= dev.reg_count) {
         return enif_make_badarg(env);
     }
-    t.stop = (uint64_t) dev.physical + dev.regs[run];
+    t.run = (uint64_t) dev.physical + dev.regs[run];
     enif_mutex_lock(usb_lock);
     /* the engine has one endpoint at a time */
     if (bus_read(dev.regs[run]) & 1) {
@@ -928,6 +930,18 @@ static ERL_NIF_TERM usb_take(ErlNifEnv *env, const ERL_NIF_TERM argv[])
         enif_make_map_put(env, map, atom(env, at[i].name), enif_make_uint64(env, at[i].value), &map);
     }
     return enif_make_tuple3(env, atom(env, "ok"), term, map);
+}
+
+static ERL_NIF_TERM usb_run(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    Taken *taken;
+    if (!enif_get_resource(env, argv[0], taken_type, (void **) &taken)) {
+        return enif_make_badarg(env);
+    }
+    enif_mutex_lock(usb_lock);
+    int e = taken->fd < 0 ? ENODEV : usb_start(taken->fd) ? errno : 0;
+    enif_mutex_unlock(usb_lock);
+    return e ? posix_error(env, e) : atom(env, "ok");
 }
 
 /* also once the FPGA is gone: detach has closed it */
@@ -989,6 +1003,7 @@ NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
 NIF(end_request, false)
 NIF(end_cancel, false)
 NIF(usb_take, false)
+NIF(usb_run, false)
 NIF_LONG(interrupt, false, outputs_waiting() > LONG_COPY)
 
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
@@ -1023,6 +1038,7 @@ static ErlNifFunc funcs[] = {
     { "end_cancel", 1, nif_end_cancel, 0 },
     { "interrupt", 0, nif_interrupt, 0 },
     { "usb_take", 7, nif_usb_take, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "usb_run", 1, nif_usb_run, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "usb_give_back", 1, nif_usb_give_back, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "peek", 2, nif_peek, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "mem_read", 3, nif_mem_read, 0 },

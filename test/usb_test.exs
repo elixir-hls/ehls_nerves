@@ -3,7 +3,7 @@ defmodule EHLS.Nerves.USBTest do
   use ExUnit.Case, async: false
   alias EHLS.Nerves.{IO, Map, USB}
 
-  # register 0 is the engine's `run`; register 1 counts what the model (c_src/model.h) was given back
+  # register 0 is the engine's `run`; register 1 counts what the model (c_src/model.h) was given back, 2 unplugs its device
   @map %Map{
     base: 0xA0000000,
     size: 0x10000,
@@ -13,7 +13,7 @@ defmodule EHLS.Nerves.USBTest do
     csrs: for(r <- 0..27, do: 4 * r),
     pipelines: 1,
     peek_stages: 0,
-    regs: [0x100, 0x2D4],
+    regs: [0x100, 0x2D4, 0x2D8],
     mems: [],
     ends: [],
     interrupt: nil
@@ -33,7 +33,8 @@ defmodule EHLS.Nerves.USBTest do
   test "an endpoint taken: its addresses; given back once", %{before: n} do
     assert {:ok, taken, at} = take()
     assert at.transfer_ring == 0x804061000 and at.doorbell == 0xFE2004F0 and at.event_trbs == 256
-    IO.reg_write(0, 1)
+    assert IO.usb_run(taken) == :ok
+    assert IO.reg_read(0) == 1
     assert IO.usb_give_back(taken) == :ok
     # the kernel wrote the engine's register, by its physical address
     assert IO.reg_read(0) == 0
@@ -52,6 +53,17 @@ defmodule EHLS.Nerves.USBTest do
     assert take() == {:error, :ebusy}
     assert_raise ArgumentError, fn -> IO.usb_take(1, 9, 0, 0x81, 16, 16384, 7) end
     assert_raise ArgumentError, fn -> IO.usb_give_back(make_ref()) end
+  end
+
+  test "the engine does not start once its device or the endpoint is gone" do
+    assert {:ok, taken, _} = take()
+    IO.reg_write(2, 1)
+    assert IO.usb_run(taken) == {:error, :enodev}
+    assert IO.reg_read(0) == 0
+    IO.reg_write(2, 0)
+    IO.usb_give_back(taken)
+    assert IO.usb_run(taken) == {:error, :enodev}
+    assert IO.reg_read(0) == 0
   end
 
   test "the process that held it has died: given back", %{before: n} do
