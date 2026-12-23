@@ -78,11 +78,12 @@ defmodule EHLS.Nerves.IO do
   def interrupt, do: not_loaded()
 
   @doc false
-  # A USB device's bulk endpoint for a circuit's engine, whose register `run` (a number, as reg_read/1's) starts it when written
-  # 1, stops it when written 0, and reads 0 once it has stopped: {:ok, taken, addresses}. usb_run/1 starts it, never by reg_write:
-  # {:error, :enodev} when the endpoint has gone with its device, and its memory with it. It is given back by usb_give_back/1, when nobody holds `taken` any more,
-  # and before the FPGA goes. The board's package has the function for applications.
-  def usb_take(_bus, _device, _interface, _endpoint, _buffers, _buffer_size, _run), do: not_loaded()
+  # A USB device's bulk endpoints for circuits' engines: `endpoints`, an IN, an OUT or both of one interface, as {address, run}.
+  # The engine's register `run` (a number, as reg_read/1's) starts it when written 1, stops it when written 0, and reads 0 once it
+  # has stopped: {:ok, taken, [addresses]}. usb_run/1 starts them, never reg_write: {:error, :enodev} when the endpoints have gone
+  # with their device, and their memory with them. They are given back by usb_give_back/1, when the process that took them
+  # ends, and before the FPGA goes. The board's package has the functions for applications.
+  def usb_take(_bus, _device, _interface, _endpoints, _buffers, _buffer_size), do: not_loaded()
   @doc false
   def usb_run(_taken), do: not_loaded()
   @doc false

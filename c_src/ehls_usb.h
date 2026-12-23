@@ -14,5 +14,6 @@ struct ehls_usb_take {
 };
 
 #define EHLS_USB_TAKE _IOWR('U', 0xe0, struct ehls_usb_take)
-/* ENODEV when the endpoint has gone with its device, and its memory with it */
+/* once per endpoint, an IN and an OUT of one interface at most; the argument is its address.
+ * ENODEV when the endpoint has gone with its device, and its memory with it */
 #define EHLS_USB_RUN _IO('U', 0xe1)

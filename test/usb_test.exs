@@ -3,7 +3,8 @@ defmodule EHLS.Nerves.USBTest do
   use ExUnit.Case, async: false
   alias EHLS.Nerves.{IO, Map, USB}
 
-  # register 0 is the engine's `run`; register 1 counts what the model (c_src/model.h) was given back, 2 unplugs its device
+  # register 0 is the engine's `run`; register 1 counts what the model (c_src/model.h) was given back, 2 unplugs its device,
+  # 3 is another engine's `run`
   @map %Map{
     base: 0xA0000000,
     size: 0x10000,
@@ -13,14 +14,14 @@ defmodule EHLS.Nerves.USBTest do
     csrs: for(r <- 0..27, do: 4 * r),
     pipelines: 1,
     peek_stages: 0,
-    regs: [0x100, 0x2D4, 0x2D8],
+    regs: [0x100, 0x2D4, 0x2D8, 0x104],
     mems: [],
     ends: [],
     interrupt: nil
   }
 
   defp attach, do: :ok = apply(IO, :attach, [~c"/dev/uio0" | Map.attach_args(@map)])
-  defp take, do: IO.usb_take(1, 9, 0, 0x81, 16, 16384, 0)
+  defp take(endpoints \\ [{0x81, 0}]), do: IO.usb_take(1, 9, 0, endpoints, 16, 16384)
   defp given_back, do: IO.reg_read(1)
 
   setup do
@@ -31,8 +32,8 @@ defmodule EHLS.Nerves.USBTest do
   end
 
   test "an endpoint taken: its addresses; given back once", %{before: n} do
-    assert {:ok, taken, at} = take()
-    assert at.transfer_ring == 0x804061000 and at.doorbell == 0xFE2004F0 and at.event_trbs == 256
+    assert {:ok, taken, [at]} = take()
+    assert at.transfer_ring == 0x804071000 and at.doorbell == 0xFE2004F0 and at.event_trbs == 256
     assert IO.usb_run(taken) == :ok
     assert IO.reg_read(0) == 1
     assert IO.usb_give_back(taken) == :ok
@@ -48,11 +49,27 @@ defmodule EHLS.Nerves.USBTest do
     assert {:ok, taken, _} = take()
     assert take() == {:error, :ebusy}
     IO.usb_give_back(taken)
-    assert IO.usb_take(1, 8, 0, 0x81, 16, 16384, 0) == {:error, :enodev}
+    assert IO.usb_take(1, 8, 0, [{0x81, 0}], 16, 16384) == {:error, :enodev}
     IO.reg_write(0, 1)
     assert take() == {:error, :ebusy}
-    assert_raise ArgumentError, fn -> IO.usb_take(1, 9, 0, 0x81, 16, 16384, 7) end
+
+    for bad <- [[{0x81, 7}], [], [0x81], [{0x81, 0}, {0x02, 3}, {0x82, 0}], {0x81, 0}],
+        do: assert_raise(ArgumentError, fn -> take(bad) end)
+
     assert_raise ArgumentError, fn -> IO.usb_give_back(make_ref()) end
+  end
+
+  test "an IN and an OUT together: both started, both stopped, given back once", %{before: n} do
+    assert {:ok, taken, [i, o]} = take([{0x81, 0}, {0x02, 3}])
+    assert i.doorbell_value == 3 and o.doorbell_value == 4 and i.interrupter_number != o.interrupter_number
+    assert IO.usb_run(taken) == :ok
+    assert {IO.reg_read(0), IO.reg_read(3)} == {1, 1}
+    assert take([{0x02, 3}]) == {:error, :ebusy}
+    assert IO.usb_give_back(taken) == :ok
+    assert {IO.reg_read(0), IO.reg_read(3), given_back()} == {0, 0, n + 1}
+    # the second is not there: the first goes back too
+    assert take([{0x81, 0}, {0x03, 3}]) == {:error, :einval}
+    assert given_back() == n + 2
   end
 
   test "the engine does not start once its device or the endpoint is gone" do
@@ -75,6 +92,23 @@ defmodule EHLS.Nerves.USBTest do
       end)
 
     assert_receive {:DOWN, ^ref, _, ^pid, _}
+    assert Enum.any?(1..100, fn _ -> given_back() == n + 1 || Process.sleep(10) == :never end)
+  end
+
+  test "it stays the process', though nothing refers to it", %{before: n} do
+    test = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        {:ok, _, _} = take()
+        :erlang.garbage_collect()
+        send(test, {:collected, given_back(), take()})
+        receive do: (:end -> :ok)
+      end)
+
+    assert_receive {:collected, ^n, {:error, :ebusy}}
+    send(pid, :end)
+    assert_receive {:DOWN, ^ref, _, ^pid, :normal}
     assert Enum.any?(1..100, fn _ -> given_back() == n + 1 || Process.sleep(10) == :never end)
   end
 
