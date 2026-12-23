@@ -13,8 +13,8 @@
  * The queue of events: a write to MODEL_EVENT is an event of the topic in MODEL_TOPIC, which came MODEL_AGO cycles before.
  * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
  *
- * USB: device 9 of bus 1 has a bulk endpoint, given away as /dev/ehls_usb does. Its giving back writes 0 to the engine's register
- * and counts in MODEL_GIVEN_BACK, over all attaches.
+ * USB: device 9 of bus 1 has a bulk IN and a bulk OUT, given away as /dev/ehls_usb does. Giving back writes 0 to the engines'
+ * registers and counts in MODEL_GIVEN_BACK, over all attaches.
  */
 #include <pthread.h>
 #include <sched.h>
@@ -290,42 +290,49 @@ static void bus_write(uint32_t at, uint32_t v)
     }
 }
 
-static struct { bool open; uint64_t run; } model_usb;
+static struct { bool open; uint64_t run[2]; } model_usb;     /* OUT, IN */
 
-static int usb_open(struct ehls_usb_take *t)
+static int usb_open(void)
 {
-    if (t->bus != 1 || t->device != 9 || t->endpoint != 0x81) {
+    memset(&model_usb, 0, sizeof(model_usb));
+    model_usb.open = true;
+    return 1000;
+}
+
+static int usb_add(int fd, struct ehls_usb_take *t)
+{
+    unsigned in = t->endpoint >> 7;
+    if (fd != 1000 || t->bus != 1 || t->device != 9) {
         errno = ENODEV;
         return -1;
     }
-    if (model_usb.open) {
-        errno = EBUSY;
+    if (t->endpoint != 0x81 && t->endpoint != 0x02) {
+        errno = EINVAL;
         return -1;
     }
-    model_usb.open = true;
-    model_usb.run = t->run;
-    t->transfer_ring = 0x804061000;
+    model_usb.run[in] = t->run;
+    t->transfer_ring = 0x804061000 + in * 0x10000;
     t->event_ring = 0x800970000;
     t->buffer = 0x41740000;
     t->doorbell = 0xfe2004f0;
     t->interrupter = 0xfe200480;
-    t->doorbell_value = 3;
-    t->interrupter_number = 1;
+    t->doorbell_value = in ? 3 : 4;
+    t->interrupter_number = 1 + in;
     t->event_trbs = 256;
-    return 1000;
+    return 0;
 }
 
 /* the device is gone once MODEL_UNPLUGGED is set */
-static int usb_start(int fd)
+static int usb_start(int fd, uint32_t endpoint)
 {
-    if (fd != 1000 || !model_usb.open) {
+    if (fd != 1000 || !model_usb.open || !model_usb.run[endpoint >> 7]) {
         abort();
     }
     if (model_words[MODEL_UNPLUGGED]) {
         errno = ENODEV;
         return -1;
     }
-    bus_write((uint32_t) (model_usb.run - dev.physical), 1);
+    bus_write((uint32_t) (model_usb.run[endpoint >> 7] - dev.physical), 1);
     return 0;
 }
 
@@ -335,6 +342,10 @@ static void usb_close(int fd)
         abort();    /* given back twice, or after the FPGA */
     }
     model_usb.open = false;
-    bus_write((uint32_t) (model_usb.run - dev.physical), 0);
+    for (int i = 0; i < 2; i++) {
+        if (model_usb.run[i]) {
+            bus_write((uint32_t) (model_usb.run[i] - dev.physical), 0);
+        }
+    }
     model_words[MODEL_GIVEN_BACK] = ++model_given_back;
 }
