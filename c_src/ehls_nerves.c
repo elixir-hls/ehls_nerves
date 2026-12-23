@@ -13,6 +13,9 @@
  * the collector may move them. The page's halves are the transfer in progress and the one after it. The engine does not
  * see the CPU's caches, so they are cleaned before it reads and invalidated after it has written. An end's lock is held
  * for everything done to it, the copy included.
+ *
+ * A USB device's bulk endpoint for an engine in the FPGA (usb_take): Linux gives it away through /dev/ehls_usb, and stops the
+ * engine by its register when the file is closed. So the file is closed while the FPGA is there: detach/0 closes those open.
  */
 #include <erl_nif.h>
 #include <errno.h>
@@ -21,8 +24,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "ehls_usb.h"
+#include "errors.h"
 
 /* the hwstream registers, in the order of EHLS.Nerves.Map's csrs/0 */
 enum {
@@ -72,7 +78,7 @@ static struct {
     volatile uint32_t *base;
     size_t size;
     uint32_t csr[CSR_COUNT];
-    uint32_t pipelines, peek_stages, sys_clk_hz;
+    uint32_t pipelines, peek_stages, sys_clk_hz, physical;    /* physical: the registers' address */
     uint32_t *regs;
     unsigned reg_count;
     Mem *mems;
@@ -87,6 +93,16 @@ static ErlNifRWLock *attached;
 static ErlNifMutex *sequence;
 static ErlNifMutex *end_locks[MAX_ENDS];
 static ErlNifResourceType *irq_type;
+
+/* an endpoint given to an engine: /dev/ehls_usb's file, -1 once it is given back. `usb_lock` for them all, and the list of
+ * those there are. Taken after `attached`, if both. */
+typedef struct Taken {
+    int fd;
+    struct Taken *next;
+} Taken;
+static ErlNifResourceType *taken_type;
+static ErlNifMutex *usb_lock;
+static Taken *taken_list;
 
 #ifdef EHLS_NERVES_MODEL
 #include "model.h"
@@ -151,6 +167,22 @@ static bool irq_unmask(int fd)
     int32_t on = 1;
     return write(fd, &on, sizeof(on)) == sizeof(on);
 }
+
+static int usb_open(struct ehls_usb_take *t)
+{
+    int fd = open("/dev/ehls_usb", O_RDWR | O_CLOEXEC);
+    if (fd >= 0 && ioctl(fd, EHLS_USB_TAKE, t)) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+/* the kernel starts the engine: only it knows that the endpoint is still there */
+static int usb_start(int fd) { return ioctl(fd, EHLS_USB_RUN); }
+/* (the kernel stops the engine first) */
+static void usb_close(int fd) { close(fd); }
 #endif
 
 static inline uint32_t get(int r) { return bus_read(dev.csr[r]); }
@@ -228,12 +260,26 @@ static void settle(void)
     }
 }
 
+/* with usb_lock */
+static void taken_close(Taken *t)
+{
+    if (t->fd >= 0) {
+        usb_close(t->fd);
+        t->fd = -1;
+    }
+}
+
 /* the engines first: once their words have settled nothing writes to the pages any more */
 static void unmap(ErlNifEnv *env)
 {
     if (!dev.base) {
         return;
     }
+    enif_mutex_lock(usb_lock);
+    for (Taken *t = taken_list; t; t = t->next) {
+        taken_close(t);
+    }
+    enif_mutex_unlock(usb_lock);
     if (dev.irq_on) {
         put(EV_ENABLE, 0);
         for (unsigned e = 0; e < dev.end_count; e++) {
@@ -267,8 +313,7 @@ static void irq_stop(ErlNifEnv *env, void *obj, ErlNifEvent fd, int direct)
 
 static ERL_NIF_TERM posix_error(ErlNifEnv *env, int e)
 {
-    const char *name = e == ENOENT ? "enoent" : e == EACCES || e == EPERM ? "eacces" : e == ENODEV ? "enodev" : e == EINVAL ? "einval" : "eio";
-    return enif_make_tuple2(env, atom(env, "error"), atom(env, name));
+    return enif_make_tuple2(env, atom(env, "error"), atom(env, error_name(e)));
 }
 
 static bool words_of(ErlNifEnv *env, ERL_NIF_TERM bin, size_t item, ErlNifBinary *b)
@@ -282,7 +327,7 @@ static bool inside(uint32_t at, uint32_t bytes, size_t size)
 }
 
 /* attach(Path, Size, Csrs, Regs, Mems, Ends): the binaries of native 32-bit words EHLS.Nerves.Map.attach_args/1 makes. Csrs: the
- * offsets in the enum's order, then the number of instances and of states, and the circuits' clock; Regs: offsets; Mems: offset, bytes, writable; Ends: EndRegs.
+ * offsets in the enum's order, then the number of instances and of states, the circuits' clock and the registers' physical address; Regs: offsets; Mems: offset, bytes, writable; Ends: EndRegs.
  * {error, {huge_pages, Had}} when there is no page for every end. */
 static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
@@ -291,7 +336,7 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     ErlNifUInt64 size;
     ErlNifBinary csrs, regs, mems, ends;
     if (enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1) <= 0 || !enif_get_uint64(env, argv[1], &size) || size == 0
-        || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 3)
+        || !words_of(env, argv[2], 4, &csrs) || csrs.size != 4 * (CSR_COUNT + 4)
         || !words_of(env, argv[3], 4, &regs) || !words_of(env, argv[4], sizeof(Mem), &mems)
         || !words_of(env, argv[5], sizeof(EndRegs), &ends) || ends.size / sizeof(EndRegs) > MAX_ENDS) {
         return enif_make_badarg(env);
@@ -384,6 +429,7 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     memcpy(&dev.pipelines, csrs.data + 4 * CSR_COUNT, 4);
     memcpy(&dev.peek_stages, csrs.data + 4 * (CSR_COUNT + 1), 4);
     dev.sys_clk_hz = sys_clk_hz;
+    memcpy(&dev.physical, csrs.data + 4 * (CSR_COUNT + 3), 4);
     if (end_count || events) {
         dev.irq = enif_alloc_resource(irq_type, sizeof(*dev.irq));
         *dev.irq = fd;
@@ -824,6 +870,94 @@ static ERL_NIF_TERM memory_write(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     return atom(env, "ok");
 }
 
+/* ---- USB endpoints for engines ---- */
+
+static void taken_gone(ErlNifEnv *env, void *obj)
+{
+    (void) env;
+    enif_mutex_lock(usb_lock);
+    taken_close(obj);
+    for (Taken **t = &taken_list; *t; t = &(*t)->next) {
+        if (*t == obj) {
+            *t = (*t)->next;
+            break;
+        }
+    }
+    enif_mutex_unlock(usb_lock);
+}
+
+static ERL_NIF_TERM usb_take(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    struct ehls_usb_take t = { 0 };
+    unsigned run;
+    if (!enif_get_uint(env, argv[0], &t.bus) || !enif_get_uint(env, argv[1], &t.device) || !enif_get_uint(env, argv[2], &t.interface)
+        || !enif_get_uint(env, argv[3], &t.endpoint) || !enif_get_uint(env, argv[4], &t.buffers)
+        || !enif_get_uint(env, argv[5], &t.buffer_size) || !enif_get_uint(env, argv[6], &run) || run >= dev.reg_count) {
+        return enif_make_badarg(env);
+    }
+    t.run = (uint64_t) dev.physical + dev.regs[run];
+    enif_mutex_lock(usb_lock);
+    /* the engine has one endpoint at a time */
+    if (bus_read(dev.regs[run]) & 1) {
+        enif_mutex_unlock(usb_lock);
+        return posix_error(env, EBUSY);
+    }
+    for (Taken *o = taken_list; o; o = o->next) {
+        if (o->fd >= 0) {
+            enif_mutex_unlock(usb_lock);
+            return posix_error(env, EBUSY);
+        }
+    }
+    int fd = usb_open(&t);
+    if (fd < 0) {
+        int e = errno;
+        enif_mutex_unlock(usb_lock);
+        return posix_error(env, e);
+    }
+    Taken *taken = enif_alloc_resource(taken_type, sizeof(*taken));
+    *taken = (Taken) { .fd = fd, .next = taken_list };
+    taken_list = taken;
+    enif_mutex_unlock(usb_lock);
+    ERL_NIF_TERM term = enif_make_resource(env, taken);
+    enif_release_resource(taken);
+    const struct { const char *name; uint64_t value; } at[] = {
+        { "transfer_ring", t.transfer_ring }, { "event_ring", t.event_ring }, { "buffer", t.buffer }, { "doorbell", t.doorbell },
+        { "interrupter", t.interrupter }, { "doorbell_value", t.doorbell_value }, { "interrupter_number", t.interrupter_number },
+        { "event_trbs", t.event_trbs },
+    };
+    ERL_NIF_TERM map = enif_make_new_map(env);
+    for (unsigned i = 0; i < sizeof(at) / sizeof(*at); i++) {
+        enif_make_map_put(env, map, atom(env, at[i].name), enif_make_uint64(env, at[i].value), &map);
+    }
+    return enif_make_tuple3(env, atom(env, "ok"), term, map);
+}
+
+static ERL_NIF_TERM usb_run(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    Taken *taken;
+    if (!enif_get_resource(env, argv[0], taken_type, (void **) &taken)) {
+        return enif_make_badarg(env);
+    }
+    enif_mutex_lock(usb_lock);
+    int e = taken->fd < 0 ? ENODEV : usb_start(taken->fd) ? errno : 0;
+    enif_mutex_unlock(usb_lock);
+    return e ? posix_error(env, e) : atom(env, "ok");
+}
+
+/* also once the FPGA is gone: detach has closed it */
+static ERL_NIF_TERM nif_usb_give_back(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    Taken *taken;
+    if (!enif_get_resource(env, argv[0], taken_type, (void **) &taken)) {
+        return enif_make_badarg(env);
+    }
+    enif_mutex_lock(usb_lock);
+    taken_close(taken);
+    enif_mutex_unlock(usb_lock);
+    return atom(env, "ok");
+}
+
 /* ---- the table ---- */
 
 #define NIF(name, whole)                                                                  \
@@ -868,6 +1002,8 @@ NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
 NIF(end_request, false)
 NIF(end_cancel, false)
+NIF(usb_take, false)
+NIF(usb_run, false)
 NIF_LONG(interrupt, false, outputs_waiting() > LONG_COPY)
 
 static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
@@ -882,9 +1018,11 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
             return -1;
         }
     }
+    taken_type = enif_open_resource_type(env, NULL, "ehls_usb_taken", taken_gone, ERL_NIF_RT_CREATE, NULL);
+    usb_lock = enif_mutex_create("ehls_usb");
     attached = enif_rwlock_create("ehls_attached");
     sequence = enif_mutex_create("ehls_sequence");
-    return irq_type && attached && sequence ? 0 : -1;
+    return irq_type && taken_type && usb_lock && attached && sequence ? 0 : -1;
 }
 
 /* peek and pipe_enable may wait for a stage: up to 10,000 and 100,000 reads, so on dirty schedulers */
@@ -899,6 +1037,9 @@ static ErlNifFunc funcs[] = {
     { "end_request", 5, nif_end_request, 0 },
     { "end_cancel", 1, nif_end_cancel, 0 },
     { "interrupt", 0, nif_interrupt, 0 },
+    { "usb_take", 7, nif_usb_take, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "usb_run", 1, nif_usb_run, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "usb_give_back", 1, nif_usb_give_back, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "peek", 2, nif_peek, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "mem_read", 3, nif_mem_read, 0 },
     { "reg_read", 1, nif_reg_read, 0 },

@@ -31,6 +31,7 @@ huge pages of 2 MiB (`HUGETLBFS`), one per input or output, and `/proc/self/page
 | one element at a time to an instance's input | yes |
 | binaries to and from an instance (DMA), up to 1 MiB each | yes |
 | events (`EHLS.PubSub`), to any number of processes | yes |
+| USB devices' control transfers (`EHLS.Nerves.USB`); their bulk endpoints into circuits by the board's package | yes |
 | `use EHLS, on: :nif` | not yet |
 
 ## Tests

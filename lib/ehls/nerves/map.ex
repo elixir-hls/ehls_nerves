@@ -129,7 +129,7 @@ defmodule EHLS.Nerves.Map do
   # what EHLS.Nerves.IO.attach/6 takes after the device's path
   def attach_args(%__MODULE__{} = m) do
     csrs =
-      for o <- Enum.map(m.csrs, &(&1 || @none)) ++ [m.pipelines, m.peek_stages, m.sys_clk_hz],
+      for o <- Enum.map(m.csrs, &(&1 || @none)) ++ [m.pipelines, m.peek_stages, m.sys_clk_hz, m.base],
           into: <<>>,
           do: <<o::native-32>>
 
