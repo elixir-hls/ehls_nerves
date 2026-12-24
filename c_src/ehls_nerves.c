@@ -78,6 +78,7 @@ typedef struct {
 typedef struct {
     uint8_t *at;
     size_t size;
+    ErlNifMutex *lock;      /* the CPU's reads and writes of it, LONG_COPY bytes at a time */
     unsigned count;
     int pin;
     uint64_t physical[];    /* its pages' */
@@ -887,8 +888,14 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
     Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
     data->size = size;
     data->count = count;
-    data->at = count ? pages_new(count, data->physical, &data->pin) : NULL;    /* (all 0) */
-    if (count && !data->at) {
+    data->at = NULL;
+    data->lock = enif_mutex_create("ehls_data");
+    if (count && data->lock) {
+        data->at = pages_new(count, data->physical, &data->pin);    /* (all 0) */
+    } else if (!data->lock) {
+        errno = ENOMEM;
+    }
+    if (!data->lock || (count && !data->at)) {
         answer = posix_error(env, errno);
         enif_release_resource(data);
         return answer;
@@ -944,6 +951,13 @@ static Data *place_of(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t n, size_
 #define LINES_AT(at) ((at) / LINE * LINE)
 #define LINES(at, n) (((at) + (n) + LINE - 1) / LINE * LINE - LINES_AT(at))
 
+/* of the `n` bytes from `at` on those done in one go, to the end of a line: a call that has a scheduler waits for no more than these */
+static size_t piece(size_t at, size_t n)
+{
+    size_t most = LONG_COPY - at % LINE;
+    return n < most ? n : most;
+}
+
 /* storage_get(Place, At, Bytes) -> Binary. The place is there as long as somebody has the term, with an FPGA or without */
 static ERL_NIF_TERM storage_get(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 {
@@ -955,11 +969,15 @@ static ERL_NIF_TERM storage_get(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     }
     ERL_NIF_TERM bin;
     uint8_t *to = enif_make_new_binary(env, n, &bin);
-    if (n) {
-        enif_mutex_lock(storage_lock);
-        cache_refetch(data->at + LINES_AT(at), LINES(at, n));
-        memcpy(to, data->at + at, n);
-        enif_mutex_unlock(storage_lock);
+    while (n) {
+        size_t some = piece(at, n);
+        enif_mutex_lock(data->lock);
+        cache_refetch(data->at + LINES_AT(at), LINES(at, some));
+        memcpy(to, data->at + at, some);
+        enif_mutex_unlock(data->lock);
+        to += some;
+        at += some;
+        n -= some;
     }
     return bin;
 }
@@ -974,13 +992,18 @@ static ERL_NIF_TERM storage_set(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     if (!data) {
         return enif_make_badarg(env);
     }
-    if (b.size) {
-        enif_mutex_lock(storage_lock);
+    const uint8_t *from = b.data;
+    for (size_t n = b.size; n;) {
+        size_t some = piece(at, n);
+        enif_mutex_lock(data->lock);
         cache_refetch(data->at + LINES_AT(at), LINE);
-        cache_refetch(data->at + LINES_AT(at + b.size - 1), LINE);
-        memcpy(data->at + at, b.data, b.size);
-        cache_clean(data->at + LINES_AT(at), LINES(at, b.size));
-        enif_mutex_unlock(storage_lock);
+        cache_refetch(data->at + LINES_AT(at + some - 1), LINE);
+        memcpy(data->at + at, from, some);
+        cache_clean(data->at + LINES_AT(at), LINES(at, some));
+        enif_mutex_unlock(data->lock);
+        from += some;
+        at += some;
+        n -= some;
     }
     return atom(env, "ok");
 }
@@ -992,6 +1015,9 @@ static void data_free(ErlNifEnv *env, void *obj)
     Data *data = obj;
     if (data->at) {
         pages_free(data->at, data->count, data->pin);
+    }
+    if (data->lock) {
+        enif_mutex_destroy(data->lock);
     }
 }
 

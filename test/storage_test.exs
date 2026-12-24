@@ -199,6 +199,12 @@ defmodule EHLS.Nerves.StorageTest do
     assert IO.storage_get(p, @page - 299_950, 300_001) == data
     write(0, 524_288, 7)
     assert IO.storage_get(p, @page - 4, 12) == binary_part(data, 299_946, 4) <> <<7::little-32>> <> binary_part(data, 299_954, 4)
+    # in pieces
+    long = :crypto.strong_rand_bytes(@page - 13)
+    assert IO.storage_set(p, 77, long) == :ok
+    assert IO.storage_get(p, 77, @page - 13) == long
+    assert IO.storage_get(p, 77 + 262_100, 300) == binary_part(long, 262_100, 300)
+    write(0, 524_288, 7)
     # what is not there
     for {at, n} <- [{@page + 100, 1}, {@page, 101}, {-1, 2}, {0, -1}, {0xFFFFFFFFFFFFFFFF, 2}], do: assert_raise(ArgumentError, fn -> IO.storage_get(p, at, n) end)
     assert_raise ArgumentError, fn -> IO.storage_set(p, @page + 99, <<1, 2>>) end
