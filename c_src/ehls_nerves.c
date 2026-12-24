@@ -57,7 +57,7 @@ enum {
 #define MAX_ENDS 31        /* an event bit each, and one for the events' queue */
 #define MAX_EVENTS 128     /* taken at one interrupt (about 0.5 ms); the queue raises it again for the others */
 #define MAX_READERS 128    /* a bound of the arrays here only */
-#define READER_PAGES 512   /* a reader's table (hls_litex_blocks.py StorageRead) */
+#define READER_PAGES 512   /* a name's table (hls_litex_blocks.py StorageName) */
 #define IDLE_US 100000     /* a circuit stopped has its words back long before */
 #define SETTLE_US 20       /* after a cancel: what the engine had asked for or handed over comes and goes within it */
 
@@ -70,7 +70,7 @@ typedef struct {
     uint32_t base, base_high, length, enable, finished;
 } EndRegs;
 
-/* what reads data by its name: its registers, the offsets as in EHLS.Nerves.Map's readers */
+/* data under a name, what the circuits read or write: its registers, the offsets as in EHLS.Nerves.Map's readers */
 typedef struct {
     uint32_t page_index, page, size, hold, busy;
 } ReaderRegs;
@@ -814,8 +814,8 @@ static void finish(ErlNifEnv *env, unsigned e)
 
 /* ---- data the circuits read by themselves ---- */
 
-/* the readers (or writers) of argv[0], [{Reader, BytesAnElement}], each with `whole` elements in `size` bytes; if not, `answer` says why */
-static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t size, bool whole, unsigned *readers, unsigned *bytes, unsigned *n, ERL_NIF_TERM *answer)
+/* the names of argv[0], their numbers in the circuits; if they are not there, `answer` says why */
+static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], unsigned *readers, unsigned *n, ERL_NIF_TERM *answer)
 {
     ERL_NIF_TERM list = argv[0], head;
     if (!dev.base || !dev.checked) {
@@ -823,11 +823,8 @@ static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t si
         return false;
     }
     for (*n = 0; enif_get_list_cell(env, list, &head, &list); (*n)++) {
-        const ERL_NIF_TERM *t;
-        int arity;
         unsigned i = *n;
-        if (i == MAX_READERS || !enif_get_tuple(env, head, &arity, &t) || arity != 2 || !enif_get_uint(env, t[0], &readers[i])
-            || readers[i] >= dev.reader_count || !enif_get_uint(env, t[1], &bytes[i]) || !bytes[i] || (whole && size % bytes[i])) {
+        if (i == MAX_READERS || !enif_get_uint(env, head, &readers[i]) || readers[i] >= dev.reader_count) {
             *n = 0;
             break;
         }
@@ -839,8 +836,8 @@ static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t si
     return true;
 }
 
-/* with `attached`: the data to its readers, if none of them reads now */
-static bool storage_give(Data *data, size_t size, const unsigned *readers, const unsigned *bytes, unsigned n)
+/* with `attached`: the data under these names, if no circuit reaches it now */
+static bool storage_give(Data *data, size_t size, const unsigned *readers, unsigned n)
 {
     enif_mutex_lock(storage_lock);
     bool idle = true;
@@ -857,7 +854,7 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, const
                 bus_write(r->regs.page_index, p);
                 bus_write(r->regs.page, (uint32_t) (data->physical[p] / PAGE));
             }
-            bus_write(r->regs.size, (uint32_t) (size / bytes[i]));
+            bus_write(r->regs.size, (uint32_t) size);
             if (r->data) {
                 enif_release_resource(r->data);
             }
@@ -870,14 +867,14 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, const
     return idle;
 }
 
-/* Memory of `size` bytes to these readers in place of what they had, `from` copied into it, or with NULL all 0: {ok, Data}, {error, busy |
+/* Memory of `size` bytes under these names in place of what they had, `from` copied into it, or with NULL all 0: {ok, Data}, {error, busy |
  * too_large | Posix}. The copy, long, without `attached`: a detach that waits for it would have every other call wait too. */
 static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *from, size_t size)
 {
-    unsigned readers[MAX_READERS], bytes[MAX_READERS], n;
+    unsigned readers[MAX_READERS], n;
     enif_rwlock_rlock(attached);
     ERL_NIF_TERM answer;
-    bool good = storage_readers(env, argv, size, from != NULL, readers, bytes, &n, &answer);
+    bool good = storage_readers(env, argv, readers, &n, &answer);
     enif_rwlock_runlock(attached);
     if (!good) {
         return answer;
@@ -909,8 +906,8 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
     }
     /* (another FPGA may be there since) */
     enif_rwlock_rlock(attached);
-    if (storage_readers(env, argv, size, from != NULL, readers, bytes, &n, &answer)) {
-        answer = !storage_give(data, size, readers, bytes, n) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+    if (storage_readers(env, argv, readers, &n, &answer)) {
+        answer = !storage_give(data, size, readers, n) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
             : enif_make_tuple2(env, atom(env, "ok"), !from ? enif_make_resource(env, data)
                                                     : count ? enif_make_resource_binary(env, data, data->at, size) : argv[1]);
     }
@@ -919,7 +916,7 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
     return answer;
 }
 
-/* storage_put([{Reader, BytesAnElement}], Binary) -> {ok, Data}: a binary of the memory they read */
+/* storage_put([Name], Binary) -> {ok, Data}: a binary of the memory the circuits read */
 static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
     (void) argc;
@@ -927,7 +924,7 @@ static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     return enif_inspect_binary(env, argv[1], &b) ? storage_make(env, argv, b.data, b.size) : enif_make_badarg(env);
 }
 
-/* storage_new([{ReaderOrWriter, BytesAnElement}], Bytes) -> {ok, Place}: for storage_get and storage_set */
+/* storage_new([Name], Bytes) -> {ok, Place}: for storage_get and storage_set */
 static ERL_NIF_TERM nif_storage_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
     (void) argc;

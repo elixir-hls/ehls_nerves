@@ -75,23 +75,23 @@ defmodule EHLS.Nerves.IO do
   def end_cancel(_end), do: not_loaded()
 
   @doc """
-  The data these `{reader, bytes of an element}` read, in place of what they had (`EHLS.Storage.load/3`): `{:ok, binary}`, the
-  data in the very memory they read, or `{:error, reason}` with the old data kept: `:busy` when one of them is reading, `:too_large`,
-  `:enomem`. The memory is given back once no reader has it and no process the binary, so new data needs room beside the old. For
+  The data circuits read under these names, their numbers in the build, in place of what was there (`EHLS.Storage.load/3`): `{:ok, binary}`, the
+  data in the very memory they read, or `{:error, reason}` with the old data kept: `:busy` when a circuit is reading it, `:too_large`,
+  `:enomem`. The memory is given back once no name has it and no process the binary, so new data needs room beside the old. For
   data that takes more than half of the memory, first let the old go: `EHLS.Storage.load(name, "", layout)`. `EHLS.Storage` keeps
   its data when `EHLS.Nerves.FPGA` starts again.
   """
-  def storage_load(readers, binary), do: storage_put(readers, binary)
+  def storage_load(names, binary), do: storage_put(names, binary)
 
   @doc false
-  def storage_put(_readers, _binary), do: not_loaded()
+  def storage_put(_names, _binary), do: not_loaded()
 
   @doc """
-  A place of so many bytes, all 0, for these `{reader or writer, bytes of an element}` (`EHLS.Storage.new/2`): `{:ok, place}`, or
+  A place of so many bytes, all 0, under these names (`EHLS.Storage.new/2`): `{:ok, place}`, or
   `{:error, reason}` as `storage_load/2`. `storage_get/3` and `storage_set/3` are the CPU's way to its bytes: they are there as long as a circuit
   or a process has the place. The CPU's caches go by lines of 64 bytes: what it writes must not share one with what a circuit writes at that moment.
   """
-  def storage_new(_users, _bytes), do: not_loaded()
+  def storage_new(_names, _bytes), do: not_loaded()
 
   @doc "So many bytes of a place, from byte `at`."
   def storage_get(_place, _at, _bytes), do: not_loaded()
