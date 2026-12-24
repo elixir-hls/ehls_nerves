@@ -13,9 +13,9 @@
  * The queue of events: a write to MODEL_EVENT is an event of the topic in MODEL_TOPIC, which came MODEL_AGO cycles before.
  * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
  *
- * Two readers of data by its name (hls_litex_blocks.py StorageRead), their registers at 0x200 + 0x20 * n in ReaderRegs' order. A write of
- * n << 28 | w to MODEL_READ puts word w, as reader n reads it, into MODEL_WORD: through its table, from the engines' memory. One to MODEL_WRITE
- * puts MODEL_WORD there, as a block that writes (StorageWrite) does.
+ * Two names of data (hls_litex_blocks.py StorageName), their registers at 0x200 + 0x20 * n in ReaderRegs' order. A write of
+ * n << 28 | w to MODEL_READ puts word w, as a circuit reads it under name n, into MODEL_WORD: through its table, from the engines' memory. One to MODEL_WRITE
+ * puts MODEL_WORD there, as a circuit that writes does.
  *
  * USB: device 9 of bus 1 has a bulk IN and a bulk OUT, given away as /dev/ehls_usb does. Giving back writes 0 to the engines'
  * registers and counts in MODEL_GIVEN_BACK, over all attaches.
@@ -222,10 +222,10 @@ static void model_engine(unsigned e, uint32_t n)
 
 static uint32_t model_table[MODEL_READERS][READER_PAGES];
 
-/* a word by reader n (of elements of one word), or to it */
+/* a word under name n, or to it */
 static uint32_t model_reader(unsigned n, uint32_t w, const uint32_t *to)
 {
-    if (w >= model_words[MODEL_READER(n) + 2]) {
+    if (w >= model_words[MODEL_READER(n) + 2] / 4) {
         return 0;
     }
     uint64_t at = (uint64_t) model_table[n][w * 4 / PAGE] * PAGE;
