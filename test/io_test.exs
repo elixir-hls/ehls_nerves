@@ -16,6 +16,7 @@ defmodule EHLS.Nerves.IOTest do
     regs: [0x100, 0x104],
     mems: [{0x1000, 0x4000, true}, {0x5000, 16, false}],
     ends: [],
+    readers: [],
     interrupt: nil
   }
 

@@ -15,5 +15,8 @@ defmodule EHLS.Runtime.Nerves do
   def socs, do: [:litex]
 
   @impl true
+  def storage?, do: true
+
+  @impl true
   def generate(out), do: EHLS.Runtime.write_indices(out, module())
 end

@@ -20,7 +20,8 @@ packages' functions work as on any runtime of Elixir HLS, from any process. Befo
 raise `:fpga_not_loaded`.
 
 The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` and a writable `/lib/firmware`; for the DMA
-huge pages of 2 MiB (`HUGETLBFS`), one per input or output, and `/proc/self/pagemap` as root.
+huge pages of 2 MiB (`HUGETLBFS`), made on demand, `io_uring` (`IO_URING`), which keeps
+them in place, and `/proc/self/pagemap` as root.
 
 ## What works
 
@@ -30,6 +31,7 @@ huge pages of 2 MiB (`HUGETLBFS`), one per input or output, and `/proc/self/page
 | instances of levels, `EHLS.GPIO`, block packages' registers and memories | yes |
 | one element at a time to an instance's input | yes |
 | binaries to and from an instance (DMA), up to 1 MiB each | yes |
+| data the circuits read by its name (`EHLS.Storage`), up to 1 GiB each | yes |
 | events (`EHLS.PubSub`), to any number of processes | yes |
 | USB devices' control transfers (`EHLS.Nerves.USB`); their bulk endpoints into circuits by the board's package | yes |
 | `use EHLS, on: :nif` | not yet |

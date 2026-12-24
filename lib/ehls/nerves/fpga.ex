@@ -18,9 +18,8 @@ defmodule EHLS.Nerves.FPGA do
   then attaches it for `EHLS.Nerves.IO`. Nothing touches the FPGA before: an access while it is not configured can hang the
   CPU.
 
-  Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The process has the
-  kernel set aside as many as are missing, which can fail when the memory is fragmented (`{:huge_pages, _}`); they stay set
-  aside when it stops, so that it can start again. The circuits' interrupt goes to
+  Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The kernel
+  may have none when the memory is fragmented (`{:huge_pages, _}`); they are kept when this process stops, so that it can start again. The circuits' interrupt goes to
   `EHLS.Nerves.Events`, which this process starts and stops.
 
   One per system. dfx-mgr must not run beside it: both load the FPGA.
@@ -84,7 +83,7 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- expect(:overlay, Path.join(@overlay, "status"), "applied"),
          :ok <- expect(:fpga_manager, "/sys/class/fpga_manager/fpga0/state", "operating"),
          {:ok, dev} <- uio(map.base, 40),
-         :ok <- huge_pages(length(map.ends)),
+         :ok <- huge_pages(length(map.ends), map.readers),
          :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
          :ok <- identified(map),
          {:ok, _} <- Events.start_link([]) do
@@ -93,6 +92,7 @@ defmodule EHLS.Nerves.FPGA do
   end
 
   defp step(_what, :ok), do: :ok
+  defp step(_what, {:ok, value}), do: {:ok, value}
   defp step(what, {:error, why}), do: {:error, {what, why}}
 
   defp expect(what, path, value) do
@@ -102,16 +102,18 @@ defmodule EHLS.Nerves.FPGA do
     end
   end
 
-  # the free ones made up to n
-  defp huge_pages(0), do: :ok
+  # Huge pages of 2 MiB: one for each CPU end, which Linux keeps for whoever has the FPGA next, and those of the circuits' data on
+  # demand, up to as many as this, which it takes back once they are not used
+  defp huge_pages(0, []), do: :ok
 
-  defp huge_pages(n) do
+  defp huge_pages(ends, _readers) do
     dir = "/sys/kernel/mm/hugepages/hugepages-2048kB"
-    count = fn name -> Path.join(dir, name) |> File.read!() |> String.trim() |> String.to_integer() end
-    missing = n - count.("free_hugepages")
-    if missing > 0, do: File.write!(Path.join(dir, "nr_hugepages"), "#{count.("nr_hugepages") + missing}")
-    free = count.("free_hugepages")
-    if free >= n, do: :ok, else: {:error, {:huge_pages, needed: n, free: free}}
+    kept = Path.join(dir, "nr_hugepages")
+
+    with :ok <- step(:huge_pages, File.write(Path.join(dir, "nr_overcommit_hugepages"), "4096")),
+         {:ok, now} <- step(:huge_pages, File.read(kept)),
+         do:
+           if(String.to_integer(String.trim(now)) < ends, do: step(:huge_pages, File.write(kept, "#{ends}")), else: :ok)
   end
 
   defp identified(map) do

@@ -8,10 +8,13 @@
  * The CPU ends: end 0 is the input and end 1 the output of an instance that gives back the bytes it takes, ends 2 and 3
  * those of another. Their registers at 0x300 + 0x20 * end, in EndRegs' order. Nothing moves by itself: a write of n to
  * MODEL_RUN lets each engine move up to n words. The engines have a memory of their own, which the cache functions
- * bring together with the CPU's page: without them the bytes are wrong. The interrupt is an eventfd.
+ * bring together with the CPU's page: without them the bytes are wrong. An engine reads any page there is (MODEL_PAGES at most). The interrupt is an eventfd.
  *
  * The queue of events: a write to MODEL_EVENT is an event of the topic in MODEL_TOPIC, which came MODEL_AGO cycles before.
  * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
+ *
+ * Two readers of data by its name (hls_litex_blocks.py StorageRead), their registers at 0x200 + 0x20 * n in ReaderRegs' order. A write of
+ * n << 28 | w to MODEL_READ puts word w, as reader n reads it, into MODEL_WORD: through its table, from the engines' memory.
  *
  * USB: device 9 of bus 1 has a bulk IN and a bulk OUT, given away as /dev/ehls_usb does. Giving back writes 0 to the engines'
  * registers and counts in MODEL_GIVEN_BACK, over all attaches.
@@ -31,7 +34,13 @@ static uint32_t model_words[1 << 16];
 static uint32_t model_given_back;
 
 #define MODEL_ENDS 4
+#define MODEL_PAGES 8
+#define MAX_SPARE 0     /* of the ends, kept over a detach: the tests count the pages */
 #define MODEL_END(e) ((0x300 + 0x20 * (e)) / 4)
+#define MODEL_READERS 2
+#define MODEL_READER(n) ((0x200 + 0x20 * (n)) / 4)
+#define MODEL_READ (0x2DC / 4)
+#define MODEL_WORD (0x2E0 / 4)
 #define MODEL_RUN (0x2C0 / 4)
 #define MODEL_EVENT (0x2C4 / 4)
 #define MODEL_TOPIC (0x2C8 / 4)
@@ -43,8 +52,8 @@ static uint32_t model_given_back;
 
 static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    uint8_t *page[MODEL_ENDS];      /* the CPU's */
-    uint8_t *memory[MODEL_ENDS];    /* the engines' */
+    uint8_t *page[MODEL_PAGES];      /* the CPU's */
+    uint8_t *memory[MODEL_PAGES];    /* the engines' */
     uint32_t offset[MODEL_ENDS];
     bool finished[MODEL_ENDS];
     uint8_t stream[MODEL_ENDS / 2][8 << 20];
@@ -78,32 +87,49 @@ static int model_open(void)
     return dma.irq = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
 
-/* an address above 4 GB, another 4 GB for each end */
-static uint8_t *page_new(unsigned end, uint64_t *physical)
+/* an address above 4 GB, another 4 GB for each page */
+static uint8_t *pages_new(unsigned count, uint64_t *physical, int *pin)
 {
-    if (end >= MODEL_ENDS) {
-        errno = ENOMEM;
-        return NULL;
+    *pin = -1;
+    uint8_t *at = NULL;
+    unsigned free_ones = 0, n = 0;
+    pthread_mutex_lock(&model_lock);
+    for (unsigned p = 0; p < MODEL_PAGES; p++) {
+        free_ones += !dma.page[p];
     }
-    *physical = (uint64_t) (8 + end) << 32 | 0x600000;
-    dma.memory[end] = calloc(1, PAGE);
-    return dma.page[end] = calloc(1, PAGE);
+    if (count <= free_ones) {
+        at = calloc(count, PAGE);
+        /* from the last: pages in a row here are not so there */
+        for (int p = MODEL_PAGES - 1; p >= 0 && n < count; p--) {
+            if (!dma.page[p]) {
+                physical[n] = (uint64_t) (8 + p) << 32 | 0x600000;
+                dma.memory[p] = calloc(1, PAGE);
+                dma.page[p] = at + (size_t) n++ * PAGE;
+            }
+        }
+    }
+    pthread_mutex_unlock(&model_lock);
+    errno = ENOMEM;
+    return at;
 }
 
-static void page_free(uint8_t *p)
+static void pages_free(uint8_t *at, unsigned count, int pin)
 {
-    for (int e = 0; e < MODEL_ENDS; e++) {
-        if (dma.page[e] == p) {
+    (void) pin;
+    pthread_mutex_lock(&model_lock);
+    for (int e = 0; e < MODEL_PAGES; e++) {
+        if (dma.page[e] && dma.page[e] >= at && dma.page[e] < at + (size_t) count * PAGE) {
             free(dma.memory[e]);
-            free(p);
             dma.page[e] = NULL;
         }
     }
+    free(at);
+    pthread_mutex_unlock(&model_lock);
 }
 
 static uint8_t *model_other_side(uint8_t *p)
 {
-    for (int e = 0; e < MODEL_ENDS; e++) {
+    for (int e = 0; e < MODEL_PAGES; e++) {
         if (dma.page[e] && p >= dma.page[e] && p < dma.page[e] + PAGE) {
             return dma.memory[e] + (p - dma.page[e]);
         }
@@ -151,10 +177,11 @@ static void model_engine(unsigned e, uint32_t n)
     if (!r[3] || dma.finished[e]) {
         return;
     }
-    if (at >> 32 != 8 + e || (at & 0xFFFFFFFF) < 0x600000 || (at & 0xFFFFFFFF) + bytes > 0x600000 + PAGE) {
-        abort();    /* not its page */
+    unsigned p = (unsigned) (at >> 32) - 8;
+    if (p >= MODEL_PAGES || !dma.page[p] || (at & 0xFFFFFFFF) < 0x600000 || (at & 0xFFFFFFFF) + bytes > 0x600000 + PAGE) {
+        abort();    /* no page */
     }
-    uint8_t *m = dma.memory[e] + ((at & 0xFFFFFFFF) - 0x600000);
+    uint8_t *m = dma.memory[p] + ((at & 0xFFFFFFFF) - 0x600000);
     for (; n && dma.offset[e] < len; n--) {
         uint32_t k = len - dma.offset[e] < 4 ? len - dma.offset[e] : 4;
         if (e % 2 == 0) {
@@ -174,6 +201,25 @@ static void model_engine(unsigned e, uint32_t n)
         dma.pending |= 1u << e;
         model_irq();
     }
+}
+
+static uint32_t model_table[MODEL_READERS][READER_PAGES];
+
+/* a word by reader n (of elements of one word) */
+static uint32_t model_reader(unsigned n, uint32_t w)
+{
+    if (w >= model_words[MODEL_READER(n) + 2]) {
+        return 0;
+    }
+    uint64_t at = (uint64_t) model_table[n][w * 4 / PAGE] * PAGE;
+    for (unsigned p = 0; p < MODEL_PAGES; p++) {
+        if (dma.page[p] && at == ((uint64_t) (8 + p) << 32 | 0x600000)) {
+            uint32_t v;
+            memcpy(&v, dma.memory[p] + w * 4 % PAGE, 4);
+            return v;
+        }
+    }
+    abort();    /* a page given back */
 }
 
 static bool model_dma_read(uint32_t at, uint32_t *v)
@@ -214,6 +260,14 @@ static void model_dma_write(uint32_t at, uint32_t v)
         dma.queue[i].value = v;
         dma.queue[i].time = model_now() - model_words[MODEL_AGO];
         model_irq();
+    } else if (r == MODEL_READ) {
+        model_words[MODEL_WORD] = model_reader(v >> 28, v & 0xFFFFFFF);
+    } else if (r >= MODEL_READER(0) && r < MODEL_READER(MODEL_READERS) && (r - MODEL_READER(0)) % 8 == 1) {
+        unsigned n = (r - MODEL_READER(0)) / 8;
+        if (!model_words[MODEL_READER(n) + 3]) {
+            abort();    /* the table changed while ranges are taken */
+        }
+        model_table[n][model_words[MODEL_READER(n)] % READER_PAGES] = v;
     } else if (r == MODEL_RUN) {
         for (unsigned e = 0; e < MODEL_ENDS; e++) {
             model_engine(e, v);

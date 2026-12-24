@@ -20,6 +20,7 @@ defmodule EHLS.Nerves.EndsTest do
     regs: [0x2C0],
     mems: [],
     ends: for(e <- 0..3, do: for(r <- 0..4, do: 0x300 + 0x20 * e + 4 * r)),
+    readers: [],
     interrupt: 1
   }
 
@@ -272,8 +273,10 @@ defmodule EHLS.Nerves.EndsTest do
   end
 
   test "attach: no page for every end; ends without the event registers; addresses outside" do
-    five = @map.ends ++ [hd(@map.ends)]
-    assert {:error, {:huge_pages, 4}} = attach_only(%{@map | ends: five})
+    # (the model has 8 pages)
+    nine = for _ <- 1..9, do: hd(@map.ends)
+    assert {:error, {:huge_pages, n}} = attach_only(%{@map | ends: nine})
+    assert n in 7..8
     assert catch_error(IO.pipe_enable(0, true)) == :fpga_not_loaded
     # not before EHLS.Nerves.FPGA has checked the design and calls interrupt/0
     :ok = attach_only(@map)
