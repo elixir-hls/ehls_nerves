@@ -35,6 +35,7 @@ static uint32_t model_given_back;
 
 #define MODEL_ENDS 4
 #define MODEL_PAGES 8
+#define MAX_SPARE 1     /* of the ends, kept over a detach: the tests of data need the others */
 #define MODEL_END(e) ((0x300 + 0x20 * (e)) / 4)
 #define MODEL_READERS 2
 #define MODEL_READER(n) ((0x200 + 0x20 * (n)) / 4)
@@ -87,8 +88,9 @@ static int model_open(void)
 }
 
 /* an address above 4 GB, another 4 GB for each page */
-static uint8_t *pages_new(unsigned count, uint64_t *physical)
+static uint8_t *pages_new(unsigned count, uint64_t *physical, int *pin)
 {
+    *pin = -1;
     uint8_t *at = NULL;
     unsigned free_ones = 0, n = 0;
     pthread_mutex_lock(&model_lock);
@@ -111,8 +113,9 @@ static uint8_t *pages_new(unsigned count, uint64_t *physical)
     return at;
 }
 
-static void pages_free(uint8_t *at, unsigned count)
+static void pages_free(uint8_t *at, unsigned count, int pin)
 {
+    (void) pin;
     pthread_mutex_lock(&model_lock);
     for (int e = 0; e < MODEL_PAGES; e++) {
         if (dma.page[e] && dma.page[e] >= at && dma.page[e] < at + (size_t) count * PAGE) {

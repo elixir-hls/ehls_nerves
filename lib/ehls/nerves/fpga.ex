@@ -19,7 +19,7 @@ defmodule EHLS.Nerves.FPGA do
   CPU.
 
   Each CPU end of the circuits (an instance's input or output) takes a huge page of 2 MiB, for its DMA. The kernel
-  makes them on demand, which can fail when the memory is fragmented (`{:huge_pages, _}`). The circuits' interrupt goes to
+  may have none when the memory is fragmented (`{:huge_pages, _}`); they are kept when this process stops, so that it can start again. The circuits' interrupt goes to
   `EHLS.Nerves.Events`, which this process starts and stops.
 
   One per system. dfx-mgr must not run beside it: both load the FPGA.
@@ -83,7 +83,7 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- expect(:overlay, Path.join(@overlay, "status"), "applied"),
          :ok <- expect(:fpga_manager, "/sys/class/fpga_manager/fpga0/state", "operating"),
          {:ok, dev} <- uio(map.base, 40),
-         :ok <- huge_pages(),
+         :ok <- huge_pages(length(map.ends), map.readers),
          :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
          :ok <- identified(map),
          {:ok, _} <- Events.start_link([]) do
@@ -92,6 +92,7 @@ defmodule EHLS.Nerves.FPGA do
   end
 
   defp step(_what, :ok), do: :ok
+  defp step(_what, {:ok, value}), do: {:ok, value}
   defp step(what, {:error, why}), do: {:error, {what, why}}
 
   defp expect(what, path, value) do
@@ -101,12 +102,18 @@ defmodule EHLS.Nerves.FPGA do
     end
   end
 
-  # Linux may make huge pages of 2 MiB on demand, up to as many as this; it takes them back once they are not used
-  defp huge_pages do
-    case File.write("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages", "4096") do
-      :ok -> :ok
-      {:error, reason} -> {:error, {:huge_pages, reason}}
-    end
+  # Huge pages of 2 MiB: one for each CPU end, which Linux keeps for whoever has the FPGA next, and those of the circuits' data on
+  # demand, up to as many as this, which it takes back once they are not used
+  defp huge_pages(0, []), do: :ok
+
+  defp huge_pages(ends, _readers) do
+    dir = "/sys/kernel/mm/hugepages/hugepages-2048kB"
+    kept = Path.join(dir, "nr_hugepages")
+
+    with :ok <- step(:huge_pages, File.write(Path.join(dir, "nr_overcommit_hugepages"), "4096")),
+         {:ok, now} <- step(:huge_pages, File.read(kept)),
+         do:
+           if(String.to_integer(String.trim(now)) < ends, do: step(:huge_pages, File.write(kept, "#{ends}")), else: :ok)
   end
 
   defp identified(map) do

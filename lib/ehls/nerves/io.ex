@@ -77,7 +77,9 @@ defmodule EHLS.Nerves.IO do
   @doc """
   The data these `{reader, bytes of an element}` read, in place of what they had (`EHLS.Storage.load/3`): `{:ok, binary}`, the
   data in the very memory they read, or `{:error, reason}` with the old data kept: `:busy` when one of them is reading, `:too_large`,
-  `:enomem`. The memory is given back once no reader has it and no process the binary.
+  `:enomem`. The memory is given back once no reader has it and no process the binary, so new data needs room beside the old. For
+  data that takes more than half of the memory, first let the old go: `EHLS.Storage.load(name, "", layout)`. `EHLS.Storage` keeps
+  its data when `EHLS.Nerves.FPGA` starts again.
   """
   def storage_load(readers, binary), do: storage_put(readers, binary)
 

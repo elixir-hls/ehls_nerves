@@ -23,12 +23,15 @@
 #include <erl_nif.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/io_uring.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include "ehls_usb.h"
 #include "errors.h"
@@ -74,6 +77,7 @@ typedef struct {
 typedef struct {
     uint8_t *at;
     unsigned count;
+    int pin;
     uint64_t physical[];    /* its pages' */
 } Data;
 
@@ -94,6 +98,7 @@ typedef struct {
     EndRegs regs;
     uint8_t *page;
     uint64_t physical;
+    int pin;
     Transfer now, next;
 } End;
 
@@ -138,26 +143,56 @@ static Taken *taken_list;
 #ifdef EHLS_NERVES_MODEL
 #include "model.h"
 #else
+#define MAX_SPARE MAX_ENDS
 static inline uint32_t bus_read(uint32_t at) { return dev.base[at / 4]; }
 static inline void bus_write(uint32_t at, uint32_t v) { dev.base[at / 4] = v; }
 
-/* `count` pages in a row here, each one piece of physical memory: huge pages, which the kernel makes on demand and takes back
- * (EHLS.Nerves.FPGA lets it). Their addresses from /proc/self/pagemap (root only) */
-static uint8_t *pages_new(unsigned count, uint64_t *physical)
+/* What keeps the pages where they are: Linux may move a page of a process to another place (to make room in the memory it keeps
+ * for the DMA of its drivers, CMA), locked or not, and an engine would go on with the old one. Buffers registered with an io_uring
+ * are pinned for as long as it is open, and moved out of that memory first; nothing else of it is used. < 0: not there, errno */
+static int pages_pin(uint8_t *at, size_t size)
+{
+    struct io_uring_params params = { 0 };
+    int ring = (int) syscall(__NR_io_uring_setup, 1, &params);
+    struct iovec all = { .iov_base = at, .iov_len = size };
+    if (ring >= 0 && syscall(__NR_io_uring_register, ring, IORING_REGISTER_BUFFERS, &all, 1) < 0) {
+        int why = errno;
+        close(ring);
+        errno = why;
+        return -1;
+    }
+    return ring;
+}
+
+static void pages_free(uint8_t *at, unsigned count, int pin)
+{
+    munmap(at, (size_t) count * PAGE);
+    close(pin);
+}
+
+/* `count` pages in a row here, at most 512, each one piece of physical memory: huge pages, which the kernel makes on demand and
+ * takes back (EHLS.Nerves.FPGA lets it). Their addresses, once they are pinned, from /proc/self/pagemap (root only) */
+static uint8_t *pages_new(unsigned count, uint64_t *physical, int *pin)
 {
     size_t size = (size_t) count * PAGE;
-    uint8_t *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE | MAP_LOCKED, -1, 0);
+    uint8_t *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     if (at == MAP_FAILED) {
+        return NULL;
+    }
+    /* (all there: a page missing would not be found by populating, which says nothing, but by touching it, with a signal) */
+    *pin = pages_pin(at, size);
+    if (*pin < 0) {
+        int why = errno == EFAULT ? ENOMEM : errno;
+        munmap(at, size);
+        errno = why;
         return NULL;
     }
     int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     long small = sysconf(_SC_PAGESIZE);
     bool ok = fd >= 0;
     for (unsigned p = 0; p < count && ok; p++) {
-        uint8_t *page = at + (size_t) p * PAGE;
         uint64_t entry = 0;
-        page[0] = 0;
-        ok = pread(fd, &entry, 8, (off_t) ((uintptr_t) page / small * 8)) == 8;
+        ok = pread(fd, &entry, 8, (off_t) ((uintptr_t) (at + (size_t) p * PAGE) / small * 8)) == 8;
         physical[p] = (entry & ((1ull << 55) - 1)) * small;
         ok = ok && (entry >> 63) && physical[p] && physical[p] % PAGE == 0;
     }
@@ -165,14 +200,12 @@ static uint8_t *pages_new(unsigned count, uint64_t *physical)
         close(fd);
     }
     if (!ok) {
-        munmap(at, size);
+        pages_free(at, count, *pin);
         errno = EACCES;
         return NULL;
     }
     return at;
 }
-
-static void pages_free(uint8_t *at, unsigned count) { munmap(at, (size_t) count * PAGE); }
 
 #ifdef __aarch64__
 #define EACH_LINE(op, p, n)                                                                      \
@@ -340,6 +373,35 @@ static void readers_off(void)
     }
 }
 
+/* With `attached` to write: an end's page. Those of the ends before a detach are kept for the next attach: once the memory is in
+ * pieces the kernel may have no other */
+static struct { uint8_t *page; uint64_t physical; int pin; } spare[MAX_SPARE];
+static unsigned spare_count;
+
+static bool end_page_new(End *end)
+{
+    if (spare_count) {
+        spare_count--;
+        end->page = spare[spare_count].page;
+        end->physical = spare[spare_count].physical;
+        end->pin = spare[spare_count].pin;
+    } else {
+        end->page = pages_new(1, &end->physical, &end->pin);
+    }
+    return end->page;
+}
+
+static void end_page_free(End *end)
+{
+    if (spare_count == MAX_SPARE) {
+        pages_free(end->page, 1, end->pin);
+        return;
+    }
+    spare[spare_count].page = end->page;
+    spare[spare_count].physical = end->physical;
+    spare[spare_count++].pin = end->pin;
+}
+
 /* the engines first: once their words have settled nothing writes to the pages any more */
 static void unmap(ErlNifEnv *env)
 {
@@ -362,7 +424,7 @@ static void unmap(ErlNifEnv *env)
         readers_off();
     }
     for (unsigned e = 0; e < dev.end_count; e++) {
-        pages_free(dev.ends[e].page, 1);
+        end_page_free(&dev.ends[e]);
     }
     if (dev.irq) {
         enif_select(env, *dev.irq, ERL_NIF_SELECT_STOP, dev.irq, NULL, atom(env, "undefined"));
@@ -487,12 +549,11 @@ static ERL_NIF_TERM nif_attach(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv
     for (unsigned e = 0; e < end_count; e++) {
         End *end = &dev.ends[e];
         memcpy(&end->regs, ends.data + e * sizeof(EndRegs), sizeof(EndRegs));
-        end->page = pages_new(1, &end->physical);
-        if (!end->page) {
+        if (!end_page_new(end)) {
             error = errno == ENOMEM ? enif_make_tuple2(env, atom(env, "error"), enif_make_tuple2(env, atom(env, "huge_pages"), enif_make_uint(env, e)))
                                     : posix_error(env, errno);
             while (e--) {
-                pages_free(dev.ends[e].page, 1);
+                end_page_free(&dev.ends[e]);
             }
 #ifndef EHLS_NERVES_MODEL
             munmap(base, size);
@@ -829,7 +890,7 @@ static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     unsigned count = (b.size + PAGE - 1) / PAGE;    /* none for no data */
     Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
     data->count = count;
-    data->at = count ? pages_new(count, data->physical) : NULL;
+    data->at = count ? pages_new(count, data->physical, &data->pin) : NULL;
     if (count && !data->at) {
         answer = posix_error(env, errno);
         enif_release_resource(data);
@@ -859,7 +920,7 @@ static void data_free(ErlNifEnv *env, void *obj)
     (void) env;
     Data *data = obj;
     if (data->at) {
-        pages_free(data->at, data->count);
+        pages_free(data->at, data->count, data->pin);
     }
 }
 

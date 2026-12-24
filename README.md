@@ -20,7 +20,8 @@ packages' functions work as on any runtime of Elixir HLS, from any process. Befo
 raise `:fpga_not_loaded`.
 
 The system needs `/sys/kernel/config/device-tree/overlays`, `uio_pdrv_genirq` and a writable `/lib/firmware`; for the DMA
-huge pages of 2 MiB (`HUGETLBFS`), made on demand, and `/proc/self/pagemap` as root.
+huge pages of 2 MiB (`HUGETLBFS`), made on demand, `io_uring` (`IO_URING`), which keeps
+them in place, and `/proc/self/pagemap` as root.
 
 ## What works
 
