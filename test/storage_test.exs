@@ -14,7 +14,7 @@ defmodule EHLS.Nerves.StorageTest do
     csrs: for(r <- 0..27, do: 4 * r),
     pipelines: 4,
     peek_stages: 4,
-    regs: [0x2DC, 0x2E0, 0x208, 0x20C, 0x210, 0x230],
+    regs: [0x2DC, 0x2E0, 0x208, 0x20C, 0x210, 0x230, 0x2E4],
     mems: [],
     ends: [],
     readers: for(n <- 0..1, do: for(r <- 0..4, do: 0x200 + 0x20 * n + 4 * r)),
@@ -24,6 +24,7 @@ defmodule EHLS.Nerves.StorageTest do
   @hold 3
   @busy 4
   @busy1 5
+  @write 6
 
   setup do
     :ok = attach()
@@ -159,6 +160,87 @@ defmodule EHLS.Nerves.StorageTest do
     # its 2 pages are not free, one is lost to another test
     assert load([{0, 4}], :binary.copy(<<7>>, 7 * @page)) == {:error, :enomem}
     assert byte_size(there) == byte_size(data)
+  end
+
+  # a circuit's write
+  defp write(reader, at, v) do
+    IO.reg_write(1, v)
+    IO.reg_write(@write, Bitwise.bsl(reader, 28) + at)
+  end
+
+  defp place(users, bytes, tries \\ 20) do
+    case IO.storage_new(users, bytes) do
+      {:error, :enomem} when tries > 0 ->
+        Process.sleep(5)
+        place(users, bytes, tries - 1)
+
+      answer ->
+        answer
+    end
+  end
+
+  test "a place the circuits write: all 0 at first, each side sees what the other wrote, beside it too" do
+    {:ok, p} = place([{0, 4}, {1, 16}], @page + 100)
+    assert IO.reg_read(@size) == div(@page + 100, 4)
+    for w <- [0, 100, 524_288, 524_312], do: assert(word(0, w) == 0)
+    assert IO.storage_get(p, 0, @page + 100) == :binary.copy(<<0>>, @page + 100)
+    # in one line of the caches: a circuit's word between the CPU's, over and over
+    for i <- 1..5 do
+      write(0, 17, 1000 + i)
+      assert IO.storage_set(p, 62, <<i, i, i, i, i>>) == :ok
+      assert IO.storage_set(p, 72, <<2000 + i::little-32>>) == :ok
+      assert <<^i, ^i, ^i, ^i, ^i, 0, c::little-32, d::little-32>> = IO.storage_get(p, 62, 14)
+      assert {c, d, word(0, 17), word(0, 18)} == {1000 + i, 2000 + i, 1000 + i, 2000 + i}
+    end
+
+    # over two pages, which lie apart
+    data = :crypto.strong_rand_bytes(300_001)
+    assert IO.storage_set(p, @page - 299_950, data) == :ok
+    assert IO.storage_get(p, @page - 299_950, 300_001) == data
+    write(0, 524_288, 7)
+    assert IO.storage_get(p, @page - 4, 12) == binary_part(data, 299_946, 4) <> <<7::little-32>> <> binary_part(data, 299_954, 4)
+    # in pieces
+    long = :crypto.strong_rand_bytes(@page - 13)
+    assert IO.storage_set(p, 77, long) == :ok
+    assert IO.storage_get(p, 77, @page - 13) == long
+    assert IO.storage_get(p, 77 + 262_100, 300) == binary_part(long, 262_100, 300)
+    write(0, 524_288, 7)
+    # what is not there
+    for {at, n} <- [{@page + 100, 1}, {@page, 101}, {-1, 2}, {0, -1}, {0xFFFFFFFFFFFFFFFF, 2}], do: assert_raise(ArgumentError, fn -> IO.storage_get(p, at, n) end)
+    assert_raise ArgumentError, fn -> IO.storage_set(p, @page + 99, <<1, 2>>) end
+    assert_raise ArgumentError, fn -> IO.storage_get(make_ref(), 0, 1) end
+    assert IO.storage_get(p, @page + 100, 0) == "" and IO.storage_set(p, @page + 100, "") == :ok
+    # as it was, while a circuit has it under way; without the FPGA too
+    IO.reg_write(@busy1, 1)
+    assert IO.storage_new([{0, 4}, {1, 16}], 100) == {:error, :busy}
+    IO.reg_write(@busy1, 0)
+    assert word(0, 524_288) == 7
+    IO.detach()
+    assert IO.storage_get(p, @page, 4) == <<7::little-32>>
+    :ok = attach()
+  end
+
+  test "places and users that are none" do
+    for {users, bytes} <- [{[], 4}, {[{2, 4}], 4}, {[{0, 0}], 4}, {[{0, 4}], 0}, {[{0, 4}], -1}, {[{0, 4}], "abcd"}, {:v, 4}],
+        do: assert_raise(ArgumentError, fn -> IO.storage_new(users, bytes) end)
+
+    assert IO.storage_new([{0, 4}], 1024 * 1024 * 1024 + 1) == {:error, :too_large}
+  end
+
+  test "several processes writing side by side in one line of the caches, a circuit's words read meanwhile" do
+    {:ok, p} = place([{0, 4}], 256)
+
+    for i <- 0..15 do
+      Task.async(fn ->
+        for v <- 1..200 do
+          :ok = IO.storage_set(p, 4 * i, <<v::little-32>>)
+          assert IO.storage_get(p, 4 * i, 4) == <<v::little-32>>
+        end
+      end)
+    end
+    |> Task.await_many(30_000)
+
+    assert for(i <- 0..15, do: word(0, i)) == List.duplicate(200, 16)
   end
 
   test "readers and sizes that are none" do

@@ -86,6 +86,19 @@ defmodule EHLS.Nerves.IO do
   @doc false
   def storage_put(_readers, _binary), do: not_loaded()
 
+  @doc """
+  A place of so many bytes, all 0, for these `{reader or writer, bytes of an element}` (`EHLS.Storage.new/2`): `{:ok, place}`, or
+  `{:error, reason}` as `storage_load/2`. `storage_get/3` and `storage_set/3` are the CPU's way to its bytes: they are there as long as a circuit
+  or a process has the place. The CPU's caches go by lines of 64 bytes: what it writes must not share one with what a circuit writes at that moment.
+  """
+  def storage_new(_users, _bytes), do: not_loaded()
+
+  @doc "So many bytes of a place, from byte `at`."
+  def storage_get(_place, _at, _bytes), do: not_loaded()
+
+  @doc "The binary into a place, from byte `at`: `:ok`."
+  def storage_set(_place, _at, _binary), do: not_loaded()
+
   @doc false
   # EHLS.Nerves.Events', first once the design is the right one, which lets the ends work: the finished transfers' messages,
   # {:ok, [{topic, word, us}]} the events, then {:select, _, _, :ready_input} to the caller at the next interrupt

@@ -14,7 +14,8 @@
  * Its interrupt is the bit after the ends', whose number MODEL_ENDS_BIT has (4 when it is 0).
  *
  * Two readers of data by its name (hls_litex_blocks.py StorageRead), their registers at 0x200 + 0x20 * n in ReaderRegs' order. A write of
- * n << 28 | w to MODEL_READ puts word w, as reader n reads it, into MODEL_WORD: through its table, from the engines' memory.
+ * n << 28 | w to MODEL_READ puts word w, as reader n reads it, into MODEL_WORD: through its table, from the engines' memory. One to MODEL_WRITE
+ * puts MODEL_WORD there, as a block that writes (StorageWrite) does.
  *
  * USB: device 9 of bus 1 has a bulk IN and a bulk OUT, given away as /dev/ehls_usb does. Giving back writes 0 to the engines'
  * registers and counts in MODEL_GIVEN_BACK, over all attaches.
@@ -41,6 +42,7 @@ static uint32_t model_given_back;
 #define MODEL_READER(n) ((0x200 + 0x20 * (n)) / 4)
 #define MODEL_READ (0x2DC / 4)
 #define MODEL_WORD (0x2E0 / 4)
+#define MODEL_WRITE (0x2E4 / 4)
 #define MODEL_RUN (0x2C0 / 4)
 #define MODEL_EVENT (0x2C4 / 4)
 #define MODEL_TOPIC (0x2C8 / 4)
@@ -137,9 +139,24 @@ static uint8_t *model_other_side(uint8_t *p)
     abort();
 }
 
-static void cache_clean(uint8_t *p, size_t n) { memcpy(model_other_side(p), p, n); }
-static void cache_drop(uint8_t *p, size_t n) { memcpy(model_other_side(p), p, n); }
-static void cache_refetch(uint8_t *p, size_t n) { memcpy(p, model_other_side(p), n); }
+/* bytes in a row here, over pages that are not in the engines' memory */
+static void model_copy(uint8_t *p, size_t n, bool out)
+{
+    while (n) {
+        uint8_t *there = model_other_side(p);
+        size_t k = 1;
+        while (k < n && model_other_side(p + k) == there + k) {
+            k = n - k < 4096 || model_other_side(p + k + 4095) != there + k + 4095 ? k + 1 : k + 4096;
+        }
+        memcpy(out ? there : p, out ? p : there, k);
+        p += k;
+        n -= k;
+    }
+}
+
+static void cache_clean(uint8_t *p, size_t n) { model_copy(p, n, true); }
+static void cache_drop(uint8_t *p, size_t n) { model_copy(p, n, true); }
+static void cache_refetch(uint8_t *p, size_t n) { model_copy(p, n, false); }
 
 /* a level, let through once until unmasked */
 static void model_irq(void)
@@ -205,8 +222,8 @@ static void model_engine(unsigned e, uint32_t n)
 
 static uint32_t model_table[MODEL_READERS][READER_PAGES];
 
-/* a word by reader n (of elements of one word) */
-static uint32_t model_reader(unsigned n, uint32_t w)
+/* a word by reader n (of elements of one word), or to it */
+static uint32_t model_reader(unsigned n, uint32_t w, const uint32_t *to)
 {
     if (w >= model_words[MODEL_READER(n) + 2]) {
         return 0;
@@ -215,6 +232,9 @@ static uint32_t model_reader(unsigned n, uint32_t w)
     for (unsigned p = 0; p < MODEL_PAGES; p++) {
         if (dma.page[p] && at == ((uint64_t) (8 + p) << 32 | 0x600000)) {
             uint32_t v;
+            if (to) {
+                memcpy(dma.memory[p] + w * 4 % PAGE, to, 4);
+            }
             memcpy(&v, dma.memory[p] + w * 4 % PAGE, 4);
             return v;
         }
@@ -261,7 +281,9 @@ static void model_dma_write(uint32_t at, uint32_t v)
         dma.queue[i].time = model_now() - model_words[MODEL_AGO];
         model_irq();
     } else if (r == MODEL_READ) {
-        model_words[MODEL_WORD] = model_reader(v >> 28, v & 0xFFFFFFF);
+        model_words[MODEL_WORD] = model_reader(v >> 28, v & 0xFFFFFFF, NULL);
+    } else if (r == MODEL_WRITE) {
+        model_reader(v >> 28, v & 0xFFFFFFF, &model_words[MODEL_WORD]);
     } else if (r >= MODEL_READER(0) && r < MODEL_READER(MODEL_READERS) && (r - MODEL_READER(0)) % 8 == 1) {
         unsigned n = (r - MODEL_READER(0)) / 8;
         if (!model_words[MODEL_READER(n) + 3]) {

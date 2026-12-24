@@ -16,6 +16,7 @@
  *
  * Data the circuits read by themselves (storage_put, EHLS.Storage) is in pages of its own, whose numbers the readers' tables
  * have. They are given back only once no reader has them in its table, none is reading, and no process has the binary of them.
+ * So is a place that circuits write too (storage_new): the CPU reads and writes it by calls, which bring its caches and the memory together.
  *
  * A USB device's bulk endpoints for engines in the FPGA (usb_take): Linux gives them away through /dev/ehls_usb, and stops the
  * engines by their registers when the file is closed. So the file is closed while the FPGA is there: detach/0 closes those open.
@@ -76,6 +77,8 @@ typedef struct {
 /* data for readers, a resource: each reader of it holds it, and the binary given to the caller */
 typedef struct {
     uint8_t *at;
+    size_t size;
+    ErlNifMutex *lock;      /* the CPU's reads and writes of it, LONG_COPY bytes at a time */
     unsigned count;
     int pin;
     uint64_t physical[];    /* its pages' */
@@ -810,8 +813,8 @@ static void finish(ErlNifEnv *env, unsigned e)
 
 /* ---- data the circuits read by themselves ---- */
 
-/* the readers of argv[0], [{Reader, BytesAnElement}], each with whole elements in argv[1]'s bytes; if not, `answer` says why */
-static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t size, unsigned *readers, unsigned *bytes, unsigned *n, ERL_NIF_TERM *answer)
+/* the readers (or writers) of argv[0], [{Reader, BytesAnElement}], each with `whole` elements in `size` bytes; if not, `answer` says why */
+static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t size, bool whole, unsigned *readers, unsigned *bytes, unsigned *n, ERL_NIF_TERM *answer)
 {
     ERL_NIF_TERM list = argv[0], head;
     if (!dev.base || !dev.checked) {
@@ -823,7 +826,7 @@ static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t si
         int arity;
         unsigned i = *n;
         if (i == MAX_READERS || !enif_get_tuple(env, head, &arity, &t) || arity != 2 || !enif_get_uint(env, t[0], &readers[i])
-            || readers[i] >= dev.reader_count || !enif_get_uint(env, t[1], &bytes[i]) || !bytes[i] || size % bytes[i]) {
+            || readers[i] >= dev.reader_count || !enif_get_uint(env, t[1], &bytes[i]) || !bytes[i] || (whole && size % bytes[i])) {
             *n = 0;
             break;
         }
@@ -866,52 +869,143 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, const
     return idle;
 }
 
-/* storage_put([{Reader, BytesAnElement}], Binary) -> {ok, Data}, {error, busy | too_large | Posix}: in place of what these readers
- * had. Data is a binary of the memory they read. The copy, long, without `attached`: a detach that waits for it would have every
- * other call wait too. */
-static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+/* Memory of `size` bytes to these readers in place of what they had, `from` copied into it, or with NULL all 0: {ok, Data}, {error, busy |
+ * too_large | Posix}. The copy, long, without `attached`: a detach that waits for it would have every other call wait too. */
+static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *from, size_t size)
 {
-    (void) argc;
-    ErlNifBinary b;
     unsigned readers[MAX_READERS], bytes[MAX_READERS], n;
-    if (!enif_inspect_binary(env, argv[1], &b)) {
-        return enif_make_badarg(env);
-    }
     enif_rwlock_rlock(attached);
     ERL_NIF_TERM answer;
-    bool good = storage_readers(env, argv, b.size, readers, bytes, &n, &answer);
+    bool good = storage_readers(env, argv, size, from != NULL, readers, bytes, &n, &answer);
     enif_rwlock_runlock(attached);
     if (!good) {
         return answer;
     }
-    if (b.size > (size_t) READER_PAGES * PAGE) {
+    if (size > (size_t) READER_PAGES * PAGE) {
         return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
     }
-    unsigned count = (b.size + PAGE - 1) / PAGE;    /* none for no data */
+    unsigned count = (size + PAGE - 1) / PAGE;    /* none for no data */
     Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
+    data->size = size;
     data->count = count;
-    data->at = count ? pages_new(count, data->physical, &data->pin) : NULL;
-    if (count && !data->at) {
+    data->at = NULL;
+    data->lock = enif_mutex_create("ehls_data");
+    if (count && data->lock) {
+        data->at = pages_new(count, data->physical, &data->pin);    /* (all 0) */
+    } else if (!data->lock) {
+        errno = ENOMEM;
+    }
+    if (!data->lock || (count && !data->at)) {
         answer = posix_error(env, errno);
         enif_release_resource(data);
         return answer;
     }
-    if (count) {
-        memcpy(data->at, b.data, b.size);
+    if (count && from) {
+        memcpy(data->at, from, size);
     }
     for (unsigned p = 0; p < count; p++) {
         cache_clean(data->at + (size_t) p * PAGE, PAGE);
     }
     /* (another FPGA may be there since) */
     enif_rwlock_rlock(attached);
-    if (storage_readers(env, argv, b.size, readers, bytes, &n, &answer)) {
-        answer = storage_give(data, b.size, readers, bytes, n)
-            ? enif_make_tuple2(env, atom(env, "ok"), count ? enif_make_resource_binary(env, data, data->at, b.size) : argv[1])
-            : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
+    if (storage_readers(env, argv, size, from != NULL, readers, bytes, &n, &answer)) {
+        answer = !storage_give(data, size, readers, bytes, n) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+            : enif_make_tuple2(env, atom(env, "ok"), !from ? enif_make_resource(env, data)
+                                                    : count ? enif_make_resource_binary(env, data, data->at, size) : argv[1]);
     }
     enif_rwlock_runlock(attached);
     enif_release_resource(data);
     return answer;
+}
+
+/* storage_put([{Reader, BytesAnElement}], Binary) -> {ok, Data}: a binary of the memory they read */
+static ERL_NIF_TERM nif_storage_put(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    ErlNifBinary b;
+    return enif_inspect_binary(env, argv[1], &b) ? storage_make(env, argv, b.data, b.size) : enif_make_badarg(env);
+}
+
+/* storage_new([{ReaderOrWriter, BytesAnElement}], Bytes) -> {ok, Place}: for storage_get and storage_set */
+static ERL_NIF_TERM nif_storage_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    ErlNifUInt64 size;
+    return enif_get_uint64(env, argv[1], &size) && size ? storage_make(env, argv, NULL, size) : enif_make_badarg(env);
+}
+
+/* the bytes from argv[1] on, `n` of them, of the place argv[0]; if they are not there NULL */
+static Data *place_of(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t n, size_t *at)
+{
+    Data *data;
+    ErlNifUInt64 from;
+    if (!enif_get_resource(env, argv[0], data_type, (void **) &data) || !enif_get_uint64(env, argv[1], &from) || from > data->size
+        || n > data->size - from) {
+        return NULL;
+    }
+    *at = from;
+    return data;
+}
+
+/* the whole lines of the caches that `n` bytes from `at` on are in */
+#define LINES_AT(at) ((at) / LINE * LINE)
+#define LINES(at, n) (((at) + (n) + LINE - 1) / LINE * LINE - LINES_AT(at))
+
+/* of the `n` bytes from `at` on those done in one go, to the end of a line: a call that has a scheduler waits for no more than these */
+static size_t piece(size_t at, size_t n)
+{
+    size_t most = LONG_COPY - at % LINE;
+    return n < most ? n : most;
+}
+
+/* storage_get(Place, At, Bytes) -> Binary. The place is there as long as somebody has the term, with an FPGA or without */
+static ERL_NIF_TERM storage_get(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    ErlNifUInt64 n;
+    size_t at;
+    Data *data = enif_get_uint64(env, argv[2], &n) ? place_of(env, argv, n, &at) : NULL;
+    if (!data) {
+        return enif_make_badarg(env);
+    }
+    ERL_NIF_TERM bin;
+    uint8_t *to = enif_make_new_binary(env, n, &bin);
+    while (n) {
+        size_t some = piece(at, n);
+        enif_mutex_lock(data->lock);
+        cache_refetch(data->at + LINES_AT(at), LINES(at, some));
+        memcpy(to, data->at + at, some);
+        enif_mutex_unlock(data->lock);
+        to += some;
+        at += some;
+        n -= some;
+    }
+    return bin;
+}
+
+/* storage_set(Place, At, Binary) -> ok. The first and the last line of the caches may have other bytes, which circuits wrote: as they are in
+ * the memory now they go back to it */
+static ERL_NIF_TERM storage_set(ErlNifEnv *env, const ERL_NIF_TERM argv[])
+{
+    ErlNifBinary b;
+    size_t at;
+    Data *data = enif_inspect_binary(env, argv[2], &b) ? place_of(env, argv, b.size, &at) : NULL;
+    if (!data) {
+        return enif_make_badarg(env);
+    }
+    const uint8_t *from = b.data;
+    for (size_t n = b.size; n;) {
+        size_t some = piece(at, n);
+        enif_mutex_lock(data->lock);
+        cache_refetch(data->at + LINES_AT(at), LINE);
+        cache_refetch(data->at + LINES_AT(at + some - 1), LINE);
+        memcpy(data->at + at, from, some);
+        cache_clean(data->at + LINES_AT(at), LINES(at, some));
+        enif_mutex_unlock(data->lock);
+        from += some;
+        at += some;
+        n -= some;
+    }
+    return atom(env, "ok");
 }
 
 /* neither a reader nor a process has it any more */
@@ -921,6 +1015,9 @@ static void data_free(ErlNifEnv *env, void *obj)
     Data *data = obj;
     if (data->at) {
         pages_free(data->at, data->count, data->pin);
+    }
+    if (data->lock) {
+        enif_mutex_destroy(data->lock);
     }
 }
 
@@ -1278,19 +1375,26 @@ static ERL_NIF_TERM nif_usb_give_back(ErlNifEnv *env, int argc, const ERL_NIF_TE
     }
 
 /* `long_one`: this call has much to move, and goes on on a dirty scheduler */
-#define NIF_LONG(name, whole, long_one)                                                   \
+#define NIF_LONG(name, whole, long_one) NIF_MOVES(name, long_one, with_fpga(env, argv, name, whole))
+#define NIF_MOVES(name, long_one, call)                                                   \
     static ERL_NIF_TERM nif_##name(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])   \
     {                                                                                     \
         if ((long_one) && enif_thread_type() == ERL_NIF_THR_NORMAL_SCHEDULER) { \
             return enif_schedule_nif(env, #name, ERL_NIF_DIRTY_JOB_IO_BOUND, nif_##name, argc, argv); \
         }                                                                                 \
-        return with_fpga(env, argv, name, whole);                                         \
+        return call;                                                                      \
     }
 
 static unsigned uint_of(ErlNifEnv *env, ERL_NIF_TERM t)
 {
     unsigned v = 0;
     return enif_get_uint(env, t, &v) ? v : 0;
+}
+
+static ErlNifUInt64 uint64_of(ErlNifEnv *env, ERL_NIF_TERM t)
+{
+    ErlNifUInt64 v = 0;
+    return enif_get_uint64(env, t, &v) ? v : 0;
 }
 
 static size_t size_of(ErlNifEnv *env, ERL_NIF_TERM t)
@@ -1311,6 +1415,8 @@ NIF_LONG(memory_read, false, uint_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(memory_write, false, size_of(env, argv[2]) / 4 > LONG_WORDS)
 NIF_LONG(end_send, false, size_of(env, argv[4]) > LONG_COPY)
 NIF(end_request, false)
+NIF_MOVES(storage_get, uint64_of(env, argv[2]) > LONG_COPY, storage_get(env, argv))
+NIF_MOVES(storage_set, size_of(env, argv[2]) > LONG_COPY, storage_set(env, argv))
 NIF(end_cancel, false)
 NIF(usb_take, false)
 NIF(usb_run, false)
@@ -1350,6 +1456,9 @@ static ErlNifFunc funcs[] = {
     { "end_send", 5, nif_end_send, 0 },
     { "end_request", 5, nif_end_request, 0 },
     { "storage_put", 2, nif_storage_put, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "storage_new", 2, nif_storage_new, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "storage_get", 3, nif_storage_get, 0 },
+    { "storage_set", 3, nif_storage_set, 0 },
     { "end_cancel", 1, nif_end_cancel, 0 },
     { "interrupt", 0, nif_interrupt, 0 },
     { "usb_take", 6, nif_usb_take, ERL_NIF_DIRTY_JOB_IO_BOUND },
