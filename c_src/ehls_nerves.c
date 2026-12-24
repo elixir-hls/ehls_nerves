@@ -375,7 +375,7 @@ static void readers_off(void)
 
 /* With `attached` to write: an end's page. Those of the ends before a detach are kept for the next attach: once the memory is in
  * pieces the kernel may have no other */
-static struct { uint8_t *page; uint64_t physical; int pin; } spare[MAX_SPARE];
+static struct { uint8_t *page; uint64_t physical; int pin; } spare[MAX_ENDS];
 static unsigned spare_count;
 
 static bool end_page_new(End *end)
