@@ -55,7 +55,7 @@ enum {
 #define LONG_COPY (256u << 10)    /* more bytes than this: on a dirty scheduler (about 0.15 ms) */
 #define MAX_ENDS 31        /* an event bit each, and one for the events' queue */
 #define MAX_EVENTS 128     /* taken at one interrupt (about 0.5 ms); the queue raises it again for the others */
-#define MAX_READERS 32
+#define MAX_READERS 128    /* a bound of the arrays here only */
 #define READER_PAGES 512   /* a reader's table (hls_litex_blocks.py StorageRead) */
 #define IDLE_US 100000     /* a circuit stopped has its words back long before */
 #define SETTLE_US 20       /* after a cancel: what the engine had asked for or handed over comes and goes within it */
