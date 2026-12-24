@@ -35,7 +35,7 @@ static uint32_t model_given_back;
 
 #define MODEL_ENDS 4
 #define MODEL_PAGES 8
-#define MAX_SPARE 1     /* of the ends, kept over a detach: the tests of data need the others */
+#define MAX_SPARE 0     /* of the ends, kept over a detach: the tests count the pages */
 #define MODEL_END(e) ((0x300 + 0x20 * (e)) / 4)
 #define MODEL_READERS 2
 #define MODEL_READER(n) ((0x200 + 0x20 * (n)) / 4)
