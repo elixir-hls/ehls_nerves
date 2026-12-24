@@ -24,7 +24,7 @@ defmodule EHLS.Nerves.Map do
   ]
   defstruct @enforce_keys
 
-  @version 4
+  @version 5
   @none 0xFFFFFFFF
   @page 4096
 
