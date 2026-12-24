@@ -48,6 +48,16 @@ defmodule EHLS.Nerves.PackTest do
     for {b, l} <- [{<<1, 2, 3>>, 16}, {:a, 8}], do: assert(kind(fn -> NIF.unpack(b, l) end) == kind(fn -> EHLS.unpack(b, l) end))
   end
 
+  test "without the NIF: as EHLS" do
+    # the module by another name: the NIF does not load into it
+    [{mod, _}] =
+      "lib/ehls/nerves/io.ex" |> File.read!() |> String.replace("defmodule EHLS.Nerves.IO do", "defmodule EHLS.Nerves.PackTest.NoNIF do") |> Code.compile_string()
+
+    assert mod.pack_part([1], 16) == :error
+    assert mod.pack([{1, -2}, {300, 70000}], {8, -16}) == EHLS.pack([{1, -2}, {300, 70000}], {8, -16})
+    assert mod.unpack(<<1, 254, 255, 44, 112, 17>>, {8, -16}) == [{1, -2}, {44, 4464}]
+  end
+
   defp kind(fun) do
     fun.()
   rescue

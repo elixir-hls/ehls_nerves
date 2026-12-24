@@ -141,10 +141,14 @@ defmodule EHLS.Nerves.IO do
     end
   end
 
+  # (without the NIF, as on a PC when it was built for the board: EHLS's too)
   @doc false
-  def pack_part(_list, _layout), do: not_loaded()
+  def pack_part(_list, _layout), do: left_to_ehls()
   @doc false
-  def unpack_part(_binary, _left, _layout, _list), do: not_loaded()
+  def unpack_part(_binary, _left, _layout, _list), do: left_to_ehls()
+
+  # :error, looked up so that the compiler does not take it for all these functions ever give
+  defp left_to_ehls, do: :persistent_term.get({__MODULE__, :instead_of_the_nif}, :error)
 
   @doc "A topic's events as messages to a process, or no more: `EHLS.PubSub.subscribe/2`, `EHLS.Nerves.Events`."
   defdelegate event_subscribe(topic, name, bits, signed, pid, active, stamps), to: EHLS.Nerves.Events, as: :subscribe
