@@ -116,11 +116,39 @@ defmodule EHLS.Nerves.IO do
   @doc false
   def usb_give_back(_taken), do: not_loaded()
 
-  @doc "`EHLS.pack/2`."
-  defdelegate pack(list, layout), to: EHLS
+  @doc "`EHLS.pack/2`, in C."
+  def pack(list, layout), do: pack(list, layout, list, [])
 
-  @doc "`EHLS.unpack/2`."
-  defdelegate unpack(binary, layout), to: EHLS
+  defp pack(rest, layout, list, done) do
+    case pack_part(rest, layout) do
+      {bin, rest} -> pack(rest, layout, list, [done | bin])
+      # what the NIF does not take is EHLS's to do or to refuse
+      :error -> EHLS.pack(list, layout)
+      bin when done == [] -> bin
+      bin -> :erlang.iolist_to_binary([done | bin])
+    end
+  end
+
+  @doc "`EHLS.unpack/2`, in C."
+  def unpack(binary, layout) when is_binary(binary), do: unpack(binary, byte_size(binary), layout, [])
+
+  defp unpack(_binary, 0, _layout, list), do: list
+
+  defp unpack(binary, left, layout, list) do
+    case unpack_part(binary, left, layout, list) do
+      {left, list} -> unpack(binary, left, layout, list)
+      :error -> EHLS.unpack(binary, layout)
+    end
+  end
+
+  # (without the NIF, as on a PC when it was built for the board: EHLS's too)
+  @doc false
+  def pack_part(_list, _layout), do: left_to_ehls()
+  @doc false
+  def unpack_part(_binary, _left, _layout, _list), do: left_to_ehls()
+
+  # :error, looked up so that the compiler does not take it for all these functions ever give
+  defp left_to_ehls, do: :persistent_term.get({__MODULE__, :instead_of_the_nif}, :error)
 
   @doc "A topic's events as messages to a process, or no more: `EHLS.PubSub.subscribe/2`, `EHLS.Nerves.Events`."
   defdelegate event_subscribe(topic, name, bits, signed, pid, active, stamps), to: EHLS.Nerves.Events, as: :subscribe
