@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1446,7 +1447,147 @@ static int load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info)
 }
 
 /* peek and pipe_enable may wait for a stage: up to 10,000 and 100,000 reads, so on dirty schedulers */
+// ---- elements to bytes and back, as EHLS.pack/2 and EHLS.unpack/2: a value of n bits in 1, 2, 4 or 8 bytes, the lowest first, cut to its bits
+// and, of a signed one (a layout below 0), its sign in the rest; a tuple one value after the other. A call does about PACK_PART bytes, the caller goes on.
+// What is not understood here is `error`, and left to EHLS.
+
+#define PACK_PART 32768
+
+static size_t value_bytes(int bits)
+{
+    return bits <= 8 ? 1 : bits <= 16 ? 2 : bits <= 32 ? 4 : 8;
+}
+
+static uint64_t cut(uint64_t v, int bits, int is_signed)
+{
+    if (bits == 64)
+        return v;
+    uint64_t mask = (UINT64_C(1) << bits) - 1;
+    v &= mask;
+    return is_signed && v >> (bits - 1) ? v | ~mask : v;
+}
+
+// the bytes of an element; 0: no layout
+static size_t layout_bytes(ErlNifEnv *env, ERL_NIF_TERM layout)
+{
+    int bits, n;
+    const ERL_NIF_TERM *of;
+    if (enif_get_int(env, layout, &bits))
+        return bits != 0 && bits >= -64 && bits <= 64 ? value_bytes(abs(bits)) : 0;
+    if (!enif_get_tuple(env, layout, &n, &of))
+        return 0;
+    size_t sum = 0;
+    for (int i = 0; i < n; i++) {
+        size_t one = layout_bytes(env, of[i]);
+        if (one == 0)
+            return 0;
+        sum += one;
+    }
+    return sum;
+}
+
+static uint8_t *pack_value(ErlNifEnv *env, ERL_NIF_TERM x, ERL_NIF_TERM layout, uint8_t *to)
+{
+    int bits, n, m;
+    const ERL_NIF_TERM *xs, *of;
+    if (enif_get_int(env, layout, &bits)) {
+        ErlNifSInt64 i;
+        ErlNifUInt64 u;
+        if (enif_get_int64(env, x, &i))
+            u = (ErlNifUInt64)i;
+        else if (!enif_get_uint64(env, x, &u))
+            return NULL;
+        uint64_t v = cut(u, abs(bits), bits < 0);
+        for (size_t k = value_bytes(abs(bits)); k > 0; k--, v >>= 8)
+            *to++ = (uint8_t)v;
+        return to;
+    }
+    if (!enif_get_tuple(env, layout, &m, &of) || !enif_get_tuple(env, x, &n, &xs) || n != m)
+        return NULL;
+    for (int i = 0; i < n && to; i++)
+        to = pack_value(env, xs[i], of[i], to);
+    return to;
+}
+
+// (list, layout): the binary, or {the first ones', the rest of the list}
+static ERL_NIF_TERM nif_pack_part(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void)argc;
+    ERL_NIF_TERM error = enif_make_atom(env, "error"), rest = argv[0], x, next;
+    size_t size = layout_bytes(env, argv[1]);
+    if (size == 0)
+        return error;
+    size_t most = PACK_PART / size + 1, n = 0;
+    ErlNifBinary bin;
+    if (!enif_alloc_binary(most * size, &bin))
+        return error;
+    uint8_t *to = bin.data;
+    while (n < most && enif_get_list_cell(env, rest, &x, &next)) {
+        to = pack_value(env, x, argv[1], to);
+        if (!to) {
+            enif_release_binary(&bin);
+            return error;
+        }
+        rest = next;
+        n++;
+    }
+    if ((n < most && !enif_is_empty_list(env, rest)) || !enif_realloc_binary(&bin, n * size)) {
+        enif_release_binary(&bin);
+        return error;
+    }
+    enif_consume_timeslice(env, (int)(1 + 20 * n / most));
+    ERL_NIF_TERM out = enif_make_binary(env, &bin);
+    return enif_is_empty_list(env, rest) ? out : enif_make_tuple2(env, out, rest);
+}
+
+static ERL_NIF_TERM unpack_value(ErlNifEnv *env, const uint8_t **from, ERL_NIF_TERM layout)
+{
+    int bits, n;
+    const ERL_NIF_TERM *of;
+    if (enif_get_int(env, layout, &bits)) {
+        size_t bytes = value_bytes(abs(bits));
+        uint64_t v = 0;
+        for (size_t k = bytes; k > 0; k--)
+            v = v << 8 | (*from)[k - 1];
+        *from += bytes;
+        v = cut(v, abs(bits), bits < 0);
+        return bits < 0 ? enif_make_int64(env, (ErlNifSInt64)v) : enif_make_uint64(env, v);
+    }
+    // (layout_bytes has looked at it)
+    enif_get_tuple(env, layout, &n, &of);
+    ERL_NIF_TERM few[16], *xs = n <= 16 ? few : enif_alloc(n * sizeof(ERL_NIF_TERM));
+    for (int i = 0; i < n; i++)
+        xs[i] = unpack_value(env, from, of[i]);
+    ERL_NIF_TERM t = enif_make_tuple_from_array(env, xs, n);
+    if (xs != few)
+        enif_free(xs);
+    return t;
+}
+
+// (binary, the bytes not gone through, layout, list): the last ones of these bytes before the list, {the bytes left, the list}
+static ERL_NIF_TERM nif_unpack_part(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void)argc;
+    ErlNifBinary bin;
+    ErlNifUInt64 left;
+    size_t size = layout_bytes(env, argv[2]);
+    if (size == 0 || !enif_inspect_binary(env, argv[0], &bin) || !enif_get_uint64(env, argv[1], &left) || left > bin.size || left % size != 0)
+        return enif_make_atom(env, "error");
+    ERL_NIF_TERM list = argv[3];
+    size_t most = PACK_PART / size + 1, n = 0;
+    for (; n < most && left > 0; n++) {
+        left -= size;
+        const uint8_t *from = bin.data + left;
+        ERL_NIF_TERM x = unpack_value(env, &from, argv[2]);
+        list = enif_make_list_cell(env, x, list);
+    }
+    enif_consume_timeslice(env, (int)(1 + 20 * n / most));
+    return enif_make_tuple2(env, enif_make_uint64(env, left), list);
+}
+
 static ErlNifFunc funcs[] = {
+    { "pack_part", 2, nif_pack_part, 0 },
+    { "unpack_part", 4, nif_unpack_part, 0 },
     { "attach", 7, nif_attach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "detach", 0, nif_detach, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "identifier", 1, nif_identifier, 0 },
