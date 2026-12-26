@@ -32,6 +32,7 @@ them in place, and `/proc/self/pagemap` as root.
 | one element at a time to an instance's input | yes |
 | binaries to and from an instance (DMA), up to 1 MiB each | yes |
 | data the circuits read or write by its name (`EHLS.Storage`), up to 1 GiB each | yes |
+| memory that is there already, a display's, say, by its physical address, for the circuits to write or read (`EHLS.Nerves.Storage`) | yes |
 | events (`EHLS.PubSub`), to any number of processes | yes |
 | USB devices' control transfers (`EHLS.Nerves.USB`); their bulk endpoints into circuits by the board's package | yes |
 | `use EHLS, on: :nif` | not yet |
