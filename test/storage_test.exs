@@ -226,7 +226,7 @@ defmodule EHLS.Nerves.StorageTest do
     {:ok, p} = Enum.find_value(32..1//-1, fn n -> with({:error, :enomem} <- IO.storage_new([1], n * @page), do: nil) end)
     assert IO.storage_set(p, 40, <<77::little-32>>) == :ok
     pages = for n <- 0..(@model_pages - 1), do: Bitwise.bsl(8 + n, 32) + 0x600000
-    assert [at] = for a <- pages, IO.storage_at([0], a, 4096) == :ok, word(0, 10) == 77, do: a
+    assert at = Enum.find(pages, &(IO.storage_at([0], &1, 4096) == :ok and word(0, 10) == 77))
     assert IO.storage_at([0], at, 4096) == :ok
     assert IO.reg_read(@size) == 4096
     write(0, 11, 78)
@@ -241,9 +241,16 @@ defmodule EHLS.Nerves.StorageTest do
         do: assert_raise(ArgumentError, fn -> IO.storage_at(users, a, n) end)
 
     assert IO.storage_at([0], at, 1024 * 1024 * 1024 + 1) == {:error, :too_large}
+    # an address of more bits than the port has
+    for a <- [Bitwise.bsl(1, 38) + @page, Bitwise.bsl(1, 38) - @page, Bitwise.bsl(1, 53) + @page] do
+      assert IO.storage_at([0], a, 2 * @page) == {:error, :out_of_reach}
+      assert IO.reg_read(@size) == 0
+    end
   end
 
   test "EHLS.Nerves.Storage: by the name, as the build has it" do
+    assert EHLS.Nerves.Storage.new(:screen, 100, at: 0x200000) == {:error, :not_used}
+
     Module.create(:hw_kernels, quote do
       def storage(:screen), do: [{0, [16]}, {0, [32]}]
       def storage(_), do: []
@@ -251,8 +258,13 @@ defmodule EHLS.Nerves.StorageTest do
 
     try do
       {:ok, _} = place([1], 4)
+      # what the CPU had under the name is no longer there, unless it stays the circuits' too
+      :persistent_term.put({EHLS.Storage, :screen}, {:place, {:words, :atomics.new(1, [])}, 4})
+      assert EHLS.Nerves.Storage.new(:screen, 2 ** 64, at: 0x200000) == {:error, :too_large}
+      assert [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() == [[0]]
       assert EHLS.Nerves.Storage.new(:screen, 100, at: Bitwise.bsl(8, 32) + 0x600000) == :ok
       assert IO.reg_read(@size) == 100
+      assert_raise ArgumentError, fn -> [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() end
       assert EHLS.Nerves.Storage.new(:other, 100, at: 0x200000) == {:error, :not_used}
       assert_raise ArgumentError, ~r/0x200400\): the address is no multiple/, fn -> EHLS.Nerves.Storage.new(:screen, 100, at: 0x200400) end
     after

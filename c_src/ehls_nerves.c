@@ -836,11 +836,13 @@ static bool storage_readers(ErlNifEnv *env, const ERL_NIF_TERM argv[], unsigned 
     return true;
 }
 
-/* with `attached`: the data under these names, if no circuit reaches it now */
-static bool storage_give(Data *data, size_t size, const unsigned *readers, unsigned n)
+/* with `attached`: the data under these names, if no circuit reaches it now. *far: the circuits' port does not reach that far (its register holds
+ * only the bits of an address there), and the names have nothing */
+static bool storage_give(Data *data, size_t size, const unsigned *readers, unsigned n, bool *far)
 {
     enif_mutex_lock(storage_lock);
     bool idle = true;
+    *far = false;
     for (unsigned i = 0; i < n; i++) {
         bus_write(dev.readers[readers[i]].regs.hold, 1);
     }
@@ -853,8 +855,9 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, unsig
             for (unsigned p = 0; p < data->count; p++) {
                 bus_write(r->regs.page_index, p);
                 bus_write(r->regs.page, (uint32_t) (data->physical[p] / PAGE));
+                *far = *far || bus_read(r->regs.page) != data->physical[p] / PAGE;
             }
-            bus_write(r->regs.size, (uint32_t) size);
+            bus_write(r->regs.size, *far ? 0 : (uint32_t) size);
             if (r->data) {
                 enif_release_resource(r->data);
             }
@@ -907,7 +910,9 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
     /* (another FPGA may be there since) */
     enif_rwlock_rlock(attached);
     if (storage_readers(env, argv, readers, &n, &answer)) {
-        answer = !storage_give(data, size, readers, n) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+        bool far;
+        answer = !storage_give(data, size, readers, n, &far) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+            : far ? enif_make_tuple2(env, atom(env, "error"), atom(env, "out_of_reach"))
             : enif_make_tuple2(env, atom(env, "ok"), !from ? enif_make_resource(env, data)
                                                     : count ? enif_make_resource_binary(env, data, data->at, size) : argv[1]);
     }
@@ -955,7 +960,10 @@ static ERL_NIF_TERM nif_storage_at(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     ERL_NIF_TERM answer;
     enif_rwlock_rlock(attached);
     if (storage_readers(env, argv, readers, &n, &answer)) {
-        answer = storage_give(data, size, readers, n) ? atom(env, "ok") : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
+        bool far;
+        answer = !storage_give(data, size, readers, n, &far) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+            : far ? enif_make_tuple2(env, atom(env, "error"), atom(env, "out_of_reach"))
+            : atom(env, "ok");
     }
     enif_rwlock_runlock(attached);
     enif_release_resource(data);

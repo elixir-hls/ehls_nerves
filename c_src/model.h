@@ -289,6 +289,7 @@ static void model_dma_write(uint32_t at, uint32_t v)
         if (!model_words[MODEL_READER(n) + 3]) {
             abort();    /* the table changed while ranges are taken */
         }
+        model_words[r] = v &= (1u << 17) - 1;    /* the port's addresses have 38 bits */
         model_table[n][model_words[MODEL_READER(n)] % READER_PAGES] = v;
     } else if (r == MODEL_RUN) {
         for (unsigned e = 0; e < MODEL_ENDS; e++) {
