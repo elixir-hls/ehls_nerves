@@ -5,6 +5,7 @@ defmodule EHLS.Nerves.StorageTest do
 
   # c_src/model.h: 8 pages, one of them lost to the test of a circuit that never ends; two readers; the register 0 has one read a word, which the register 1 then holds
   @page 2 * 1024 * 1024
+  @model_pages 8
   @map %Map{
     base: 0,
     size: 0x10000,
@@ -218,6 +219,59 @@ defmodule EHLS.Nerves.StorageTest do
     IO.detach()
     assert IO.storage_get(p, @page, 4) == <<7::little-32>>
     :ok = attach()
+  end
+
+  test "memory that is there already, by its address: the circuits', and never given back" do
+    # every page the model has left (it stops at one that is nobody's), of which the first one is not known here
+    {:ok, p} = Enum.find_value(32..1//-1, fn n -> with({:error, :enomem} <- IO.storage_new([1], n * @page), do: nil) end)
+    assert IO.storage_set(p, 40, <<77::little-32>>) == :ok
+    pages = for n <- 0..(@model_pages - 1), do: Bitwise.bsl(8 + n, 32) + 0x600000
+    assert at = Enum.find(pages, &(IO.storage_at([0], &1, 4096) == :ok and word(0, 10) == 77))
+    assert IO.storage_at([0], at, 4096) == :ok
+    assert IO.reg_read(@size) == 4096
+    write(0, 11, 78)
+    assert IO.storage_get(p, 40, 8) == <<77::little-32, 78::little-32>>
+    IO.reg_write(@busy1, 1)
+    assert IO.storage_at([0, 1], at, 100) == {:error, :busy}
+    IO.reg_write(@busy1, 0)
+    # another in its place: the memory is still its owner's
+    assert IO.storage_at([0], Enum.find(pages, &(&1 != at)), 4) == :ok
+    assert IO.storage_get(p, 40, 8) == <<77::little-32, 78::little-32>>
+    for {users, a, n} <- [{[], at, 4}, {[2], at, 4}, {[0], at + 4096, 4}, {[0], 0, 4}, {[0], -@page, 4}, {[0], at, 0}, {[0], at, -1}, {[0], 0xFFFFFFFFFFE00000, @page}],
+        do: assert_raise(ArgumentError, fn -> IO.storage_at(users, a, n) end)
+
+    assert IO.storage_at([0], at, 1024 * 1024 * 1024 + 1) == {:error, :too_large}
+    # an address of more bits than the port has
+    for a <- [Bitwise.bsl(1, 38) + @page, Bitwise.bsl(1, 38) - @page, Bitwise.bsl(1, 53) + @page] do
+      assert IO.storage_at([0], a, 2 * @page) == {:error, :out_of_reach}
+      assert IO.reg_read(@size) == 0
+    end
+  end
+
+  test "EHLS.Nerves.Storage: by the name, as the build has it" do
+    assert EHLS.Nerves.Storage.new(:screen, 100, at: 0x200000) == {:error, :not_used}
+
+    Module.create(:hw_kernels, quote do
+      def storage(:screen), do: [{0, [16]}, {0, [32]}]
+      def storage(_), do: []
+    end, Macro.Env.location(__ENV__))
+
+    try do
+      {:ok, _} = place([1], 4)
+      # what the CPU had under the name is no longer there, unless it stays the circuits' too
+      :persistent_term.put({EHLS.Storage, :screen}, {:place, {:words, :atomics.new(1, [])}, 4})
+      assert EHLS.Nerves.Storage.new(:screen, 2 ** 64, at: 0x200000) == {:error, :too_large}
+      assert [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() == [[0]]
+      assert EHLS.Nerves.Storage.new(:screen, 100, at: Bitwise.bsl(8, 32) + 0x600000) == :ok
+      assert IO.reg_read(@size) == 100
+      assert_raise ArgumentError, fn -> [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() end
+      assert EHLS.Nerves.Storage.new(:other, 100, at: 0x200000) == {:error, :not_used}
+      assert_raise ArgumentError, ~r/0x200400\): the address is no multiple/, fn -> EHLS.Nerves.Storage.new(:screen, 100, at: 0x200400) end
+    after
+      :code.purge(:hw_kernels)
+      :code.delete(:hw_kernels)
+      :code.purge(:hw_kernels)
+    end
   end
 
   test "places and users that are none" do
