@@ -93,6 +93,9 @@ defmodule EHLS.Nerves.IO do
   """
   def storage_new(_names, _bytes), do: not_loaded()
 
+  @doc "Memory from a physical address on under these names, for the circuits only (`EHLS.Nerves.Storage.new/3`): `:ok`, or `{:error, reason}`."
+  def storage_at(_names, _address, _bytes), do: not_loaded()
+
   @doc "So many bytes of a place, from byte `at`."
   def storage_get(_place, _at, _bytes), do: not_loaded()
 

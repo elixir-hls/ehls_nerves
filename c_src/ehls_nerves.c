@@ -932,6 +932,36 @@ static ERL_NIF_TERM nif_storage_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     return enif_get_uint64(env, argv[1], &size) && size ? storage_make(env, argv, NULL, size) : enif_make_badarg(env);
 }
 
+/* storage_at([Name], Address, Bytes) -> ok: memory that is there already, from a physical address on, for the circuits only. Nobody here can tell
+ * whether it is what the caller means */
+static ERL_NIF_TERM nif_storage_at(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    unsigned readers[MAX_READERS], n;
+    ErlNifUInt64 physical, size;
+    if (!enif_get_uint64(env, argv[1], &physical) || !physical || physical % PAGE || !enif_get_uint64(env, argv[2], &size) || !size
+        || size > UINT64_MAX - physical) {
+        return enif_make_badarg(env);
+    }
+    if (size > (size_t) READER_PAGES * PAGE) {
+        return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
+    }
+    unsigned count = (size + PAGE - 1) / PAGE;
+    Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
+    *data = (Data) { .size = size, .count = count };    /* (no `at`: it is not given back) */
+    for (unsigned p = 0; p < count; p++) {
+        data->physical[p] = physical + (uint64_t) p * PAGE;
+    }
+    ERL_NIF_TERM answer;
+    enif_rwlock_rlock(attached);
+    if (storage_readers(env, argv, readers, &n, &answer)) {
+        answer = storage_give(data, size, readers, n) ? atom(env, "ok") : enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"));
+    }
+    enif_rwlock_runlock(attached);
+    enif_release_resource(data);
+    return answer;
+}
+
 /* the bytes from argv[1] on, `n` of them, of the place argv[0]; if they are not there NULL */
 static Data *place_of(ErlNifEnv *env, const ERL_NIF_TERM argv[], size_t n, size_t *at)
 {
@@ -1595,6 +1625,7 @@ static ErlNifFunc funcs[] = {
     { "end_request", 5, nif_end_request, 0 },
     { "storage_put", 2, nif_storage_put, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "storage_new", 2, nif_storage_new, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "storage_at", 3, nif_storage_at, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "storage_get", 3, nif_storage_get, 0 },
     { "storage_set", 3, nif_storage_set, 0 },
     { "end_cancel", 1, nif_end_cancel, 0 },
