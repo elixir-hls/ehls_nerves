@@ -4,15 +4,15 @@ defmodule EHLS.Nerves.Memory do
 
   ```elixir
   definstance show(screen :: memory, lines, places) do
-    screen |> write(places, lines |> map(&pixels/1) |> chunk_every(960))
+    write(screen, places, lines |> map(&pixels/1) |> chunk_every(960))
   end
 
-  screen = EHLS.Nerves.Memory.at(address, 32, 1024 * 768)
-  screen = show(screen, lines, places)
+  {:ok, _} = Agent.start_link(fn -> EHLS.Nerves.Memory.at(address, 32, 1024 * 768) end, name: Screen)
+  Agent.get(Screen, &show(&1, lines, places))    #=> :ok
   ```
 
-  It is used as one of `EHLS.Memory.new/2`, by one process or in an `EHLS.Agent`, but for the circuits only: the CPU reaches the memory its owner's way,
-  and `EHLS.Stream.read/2` and `write/3` outside an instance raise.
+  It is made and used in an `Agent`, as one of `EHLS.Memory.new/2`, but for the circuits only: the CPU reaches the memory its owner's way,
+  and `EHLS.Memory.read/2` and `write/3` outside an instance raise.
 
   > #### The address is taken as it is {: .warning}
   >

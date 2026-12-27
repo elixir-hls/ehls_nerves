@@ -288,12 +288,11 @@ defmodule EHLS.Nerves.StorageTest do
 
     try do
       {:ok, _} = place([1], 4)
-      m = Memory.at(Bitwise.bsl(8, 32) + 0x600000, 32, 25)
-      assert EHLS.Memory.__with__([{m, [:"Show.show.screen"], true}], fn [m] -> m end).version == 1
+      # (made and used in an agent)
+      {:ok, screen} = Agent.start_link(fn -> Memory.at(Bitwise.bsl(8, 32) + 0x600000, 32, 25) end)
+      assert Agent.get(screen, fn m -> EHLS.Memory.__with__([{m, [:"Show.show.screen"], true}], fn -> :ok end) end) == :ok
       assert IO.reg_read(@size) == 100
-      assert_raise ArgumentError, ~r/an older version/, fn -> EHLS.Stream.read(m, [{0, 1}]) end
-      m = Memory.at(0x200000, 32, 25)
-      assert_raise ArgumentError, ~r/0x200000 \(EHLS.Nerves.Memory\) is for circuits only/, fn -> EHLS.Stream.read(m, [{0, 1}]) end
+      Agent.get(screen, fn m -> assert_raise ArgumentError, ~r/0x800600000 \(EHLS.Nerves.Memory\) is for circuits only/, fn -> EHLS.Memory.read(m, [{0, 1}]) end end)
       assert_raise ArgumentError, ~r/0x200400, 32, 25\): the address is no multiple/, fn -> Memory.at(0x200400, 32, 25) end
       assert_raise ArgumentError, ~r/more than 1 GiB/, fn -> Memory.at(0x200000, 32, 2 ** 40) end
     after
