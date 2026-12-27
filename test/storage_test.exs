@@ -78,6 +78,34 @@ defmodule EHLS.Nerves.StorageTest do
     assert word(reader, n) == 0
   end
 
+  test "a place made without a name, given to one and to another" do
+    {:ok, a} = IO.storage_make(1000)
+    {:ok, b} = IO.storage_make(@page + 8)
+    [da, db] = for {place, n} <- [{a, 1000}, {b, @page + 8}], d = :crypto.strong_rand_bytes(n), do: (:ok = IO.storage_set(place, 0, d); d)
+    assert IO.storage_give([0], a) == :ok
+    assert IO.storage_give([0], a) == :ok
+    same(0, da)
+    assert IO.storage_give([0, 1], b) == :ok
+    same(0, db)
+    same(1, db)
+    assert IO.storage_give([1], a) == :ok
+    same(1, da)
+    same(0, db)
+    assert IO.reg_read(@hold) == 0
+
+    # after a new start the names have nothing
+    :ok = IO.detach()
+    assert {:ok, c} = IO.storage_make(8)
+    assert_raise ErlangError, ~r/fpga_not_loaded/, fn -> IO.storage_give([0], c) end
+    :ok = attach()
+    assert word(0, 0) == 0
+    assert IO.storage_give([0], a) == :ok
+    same(0, da)
+    assert_raise ArgumentError, fn -> IO.storage_make(0) end
+    assert_raise ArgumentError, fn -> IO.storage_give([], a) end
+    assert IO.storage_make(@page * 512 + 1) == {:error, :too_large}
+  end
+
   test "read by the circuit as it was loaded, over its pages; other data in its place" do
     for n <- [4, 400, @page - 4, @page, @page + 4, 3 * @page + 1000] do
       data = :crypto.strong_rand_bytes(n)

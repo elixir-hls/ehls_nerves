@@ -861,8 +861,10 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, unsig
             if (r->data) {
                 enif_release_resource(r->data);
             }
-            enif_keep_resource(data);
-            r->data = data;
+            r->data = *far ? NULL : data;
+            if (r->data) {
+                enif_keep_resource(data);
+            }
         }
         bus_write(r->regs.hold, 0);
     }
@@ -870,8 +872,37 @@ static bool storage_give(Data *data, size_t size, const unsigned *readers, unsig
     return idle;
 }
 
+/* memory of `size` bytes, `from` copied into it, or with NULL all 0; NULL where there is none, `answer` says why. The copy, long, without
+ * `attached`: a detach that waits for it would have every other call wait too. */
+static Data *data_new(ErlNifEnv *env, const uint8_t *from, size_t size, ERL_NIF_TERM *answer)
+{
+    unsigned count = (size + PAGE - 1) / PAGE;    /* none for no data */
+    Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
+    data->size = size;
+    data->count = count;
+    data->at = NULL;
+    data->lock = enif_mutex_create("ehls_data");
+    if (count && data->lock) {
+        data->at = pages_new(count, data->physical, &data->pin);    /* (all 0) */
+    } else if (!data->lock) {
+        errno = ENOMEM;
+    }
+    if (!data->lock || (count && !data->at)) {
+        *answer = posix_error(env, errno);
+        enif_release_resource(data);
+        return NULL;
+    }
+    if (count && from) {
+        memcpy(data->at, from, size);
+    }
+    for (unsigned p = 0; p < count; p++) {
+        cache_clean(data->at + (size_t) p * PAGE, PAGE);
+    }
+    return data;
+}
+
 /* Memory of `size` bytes under these names in place of what they had, `from` copied into it, or with NULL all 0: {ok, Data}, {error, busy |
- * too_large | Posix}. The copy, long, without `attached`: a detach that waits for it would have every other call wait too. */
+ * too_large | Posix}. */
 static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *from, size_t size)
 {
     unsigned readers[MAX_READERS], n;
@@ -885,27 +916,9 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
     if (size > (size_t) READER_PAGES * PAGE) {
         return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
     }
-    unsigned count = (size + PAGE - 1) / PAGE;    /* none for no data */
-    Data *data = enif_alloc_resource(data_type, sizeof(Data) + count * sizeof(data->physical[0]));
-    data->size = size;
-    data->count = count;
-    data->at = NULL;
-    data->lock = enif_mutex_create("ehls_data");
-    if (count && data->lock) {
-        data->at = pages_new(count, data->physical, &data->pin);    /* (all 0) */
-    } else if (!data->lock) {
-        errno = ENOMEM;
-    }
-    if (!data->lock || (count && !data->at)) {
-        answer = posix_error(env, errno);
-        enif_release_resource(data);
+    Data *data = data_new(env, from, size, &answer);
+    if (!data) {
         return answer;
-    }
-    if (count && from) {
-        memcpy(data->at, from, size);
-    }
-    for (unsigned p = 0; p < count; p++) {
-        cache_clean(data->at + (size_t) p * PAGE, PAGE);
     }
     /* (another FPGA may be there since) */
     enif_rwlock_rlock(attached);
@@ -914,7 +927,7 @@ static ERL_NIF_TERM storage_make(ErlNifEnv *env, const ERL_NIF_TERM argv[], cons
         answer = !storage_give(data, size, readers, n, &far) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
             : far ? enif_make_tuple2(env, atom(env, "error"), atom(env, "out_of_reach"))
             : enif_make_tuple2(env, atom(env, "ok"), !from ? enif_make_resource(env, data)
-                                                    : count ? enif_make_resource_binary(env, data, data->at, size) : argv[1]);
+                                                    : size ? enif_make_resource_binary(env, data, data->at, size) : argv[1]);
     }
     enif_rwlock_runlock(attached);
     enif_release_resource(data);
@@ -935,6 +948,55 @@ static ERL_NIF_TERM nif_storage_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     (void) argc;
     ErlNifUInt64 size;
     return enif_get_uint64(env, argv[1], &size) && size ? storage_make(env, argv, NULL, size) : enif_make_badarg(env);
+}
+
+/* storage_make(Bytes) -> {ok, Place}: under no name yet, for storage_give, storage_get and storage_set. With an FPGA or without */
+static ERL_NIF_TERM nif_storage_make(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    ErlNifUInt64 size;
+    if (!enif_get_uint64(env, argv[0], &size) || !size) {
+        return enif_make_badarg(env);
+    }
+    if (size > (size_t) READER_PAGES * PAGE) {
+        return enif_make_tuple2(env, atom(env, "error"), atom(env, "too_large"));
+    }
+    ERL_NIF_TERM answer;
+    Data *data = data_new(env, NULL, size, &answer);
+    if (data) {
+        answer = enif_make_tuple2(env, atom(env, "ok"), enif_make_resource(env, data));
+        enif_release_resource(data);
+    }
+    return answer;
+}
+
+/* storage_give([Name], Place) -> ok: a place's memory under these names; nothing to do, and no circuit held, where they have it already. Before each
+ * call of a circuit (EHLS.Memory), so on an ordinary scheduler: a table's pages are at most some hundred writes */
+static ERL_NIF_TERM nif_storage_give(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void) argc;
+    unsigned readers[MAX_READERS], n, others = 0;
+    Data *data;
+    if (!enif_get_resource(env, argv[1], data_type, (void **) &data) || !data->at) {
+        return enif_make_badarg(env);
+    }
+    ERL_NIF_TERM answer;
+    enif_rwlock_rlock(attached);
+    if (storage_readers(env, argv, readers, &n, &answer)) {
+        bool far = false;
+        enif_mutex_lock(storage_lock);
+        for (unsigned i = 0; i < n; i++) {
+            if (dev.readers[readers[i]].data != data) {
+                readers[others++] = readers[i];
+            }
+        }
+        enif_mutex_unlock(storage_lock);
+        answer = others && !storage_give(data, data->size, readers, others, &far) ? enif_make_tuple2(env, atom(env, "error"), atom(env, "busy"))
+            : far ? enif_make_tuple2(env, atom(env, "error"), atom(env, "out_of_reach"))
+            : atom(env, "ok");
+    }
+    enif_rwlock_runlock(attached);
+    return answer;
 }
 
 /* storage_at([Name], Address, Bytes) -> ok: memory that is there already, from a physical address on, for the circuits only. Nobody here can tell
@@ -1633,6 +1695,8 @@ static ErlNifFunc funcs[] = {
     { "end_request", 5, nif_end_request, 0 },
     { "storage_put", 2, nif_storage_put, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "storage_new", 2, nif_storage_new, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "storage_make", 1, nif_storage_make, ERL_NIF_DIRTY_JOB_IO_BOUND },
+    { "storage_give", 2, nif_storage_give, 0 },
     { "storage_at", 3, nif_storage_at, ERL_NIF_DIRTY_JOB_IO_BOUND },
     { "storage_get", 3, nif_storage_get, 0 },
     { "storage_set", 3, nif_storage_set, 0 },

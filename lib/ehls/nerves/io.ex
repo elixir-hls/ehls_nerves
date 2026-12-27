@@ -93,6 +93,15 @@ defmodule EHLS.Nerves.IO do
   """
   def storage_new(_names, _bytes), do: not_loaded()
 
+  @doc """
+  A place of so many bytes, all 0, under no name (`EHLS.Memory.new/2`): `{:ok, place}`, or `{:error, reason}` as `storage_new/2`. It is given back once
+  no process and no name has it.
+  """
+  def storage_make(_bytes), do: not_loaded()
+
+  @doc "A place under these names, in place of what they had: `:ok`, at once where they have it already, or `{:error, reason}` as `storage_new/2`."
+  def storage_give(_names, _place), do: not_loaded()
+
   @doc "Memory from a physical address on under these names, for the circuits only (`EHLS.Nerves.Storage.new/3`): `:ok`, or `{:error, reason}`."
   def storage_at(_names, _address, _bytes), do: not_loaded()
 
