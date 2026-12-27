@@ -276,25 +276,26 @@ defmodule EHLS.Nerves.StorageTest do
     end
   end
 
-  test "EHLS.Nerves.Storage: by the name, as the build has it" do
-    assert EHLS.Nerves.Storage.new(:screen, 100, at: 0x200000) == {:error, :not_used}
+  test "EHLS.Nerves.Memory: a memory at an address, for the circuits only" do
+    alias EHLS.Nerves.Memory
+    assert_raise ArgumentError, ~r/only on a board/, fn -> Memory.at(0x200000, 32, 25) end
 
     Module.create(:hw_kernels, quote do
-      def storage(:screen), do: [{0, [16]}, {0, [32]}]
+      def runtime, do: EHLS.Nerves.IO
+      def storage(:"Show.show.screen"), do: [{0, [32]}, {0, [32]}]
       def storage(_), do: []
     end, Macro.Env.location(__ENV__))
 
     try do
       {:ok, _} = place([1], 4)
-      # what the CPU had under the name is no longer there, unless it stays the circuits' too
-      :persistent_term.put({EHLS.Storage, :screen}, {:place, {:words, :atomics.new(1, [])}, 4})
-      assert EHLS.Nerves.Storage.new(:screen, 2 ** 64, at: 0x200000) == {:error, :too_large}
-      assert [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() == [[0]]
-      assert EHLS.Nerves.Storage.new(:screen, 100, at: Bitwise.bsl(8, 32) + 0x600000) == :ok
+      m = Memory.at(Bitwise.bsl(8, 32) + 0x600000, 32, 25)
+      assert EHLS.Memory.__with__([{m, [:"Show.show.screen"], true}], fn [m] -> m end).version == 1
       assert IO.reg_read(@size) == 100
-      assert_raise ArgumentError, fn -> [{0, 1}] |> EHLS.Stream.read(:screen, 32) |> Enum.to_list() end
-      assert EHLS.Nerves.Storage.new(:other, 100, at: 0x200000) == {:error, :not_used}
-      assert_raise ArgumentError, ~r/0x200400\): the address is no multiple/, fn -> EHLS.Nerves.Storage.new(:screen, 100, at: 0x200400) end
+      assert_raise ArgumentError, ~r/an older version/, fn -> EHLS.Stream.read(m, [{0, 1}]) end
+      m = Memory.at(0x200000, 32, 25)
+      assert_raise ArgumentError, ~r/0x200000 \(EHLS.Nerves.Memory\) is for circuits only/, fn -> EHLS.Stream.read(m, [{0, 1}]) end
+      assert_raise ArgumentError, ~r/0x200400, 32, 25\): the address is no multiple/, fn -> Memory.at(0x200400, 32, 25) end
+      assert_raise ArgumentError, ~r/more than 1 GiB/, fn -> Memory.at(0x200000, 32, 2 ** 40) end
     after
       :code.purge(:hw_kernels)
       :code.delete(:hw_kernels)

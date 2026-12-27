@@ -13,7 +13,7 @@ defmodule EHLS.Nerves.IO do
   A binary to or from an instance goes by DMA, without waiting: the message `{name, tag, value}` comes to the caller when
   it is over. An end takes two transfers, the one in progress and the next; one is at most #{1024 * 1024} bytes.
 
-  Data that circuits read by its name (`EHLS.Storage`) goes into huge pages of 2 MiB, at most 1 GiB for a name.
+  A memory of circuits (`EHLS.Memory`) is in huge pages of 2 MiB, at most 1 GiB.
 
   Events come as messages, from `EHLS.Nerves.Events`.
   """
@@ -75,10 +75,10 @@ defmodule EHLS.Nerves.IO do
   def end_cancel(_end), do: not_loaded()
 
   @doc """
-  The data circuits read under these names, their numbers in the build, in place of what was there (`EHLS.Storage.load/3`): `{:ok, binary}`, the
+  The data circuits read under these names, their numbers in the build, in place of what was there: `{:ok, binary}`, the
   data in the very memory they read, or `{:error, reason}` with the old data kept: `:busy` when a circuit is reading it, `:too_large`,
   `:enomem`. The memory is given back once no name has it and no process the binary, so new data needs room beside the old. For
-  data that takes more than half of the memory, first let the old go: `EHLS.Storage.load(name, "", layout)`. `EHLS.Storage` keeps
+  data that takes more than half of the memory, first let the old go: `storage_load(names, "")`. The caller keeps
   its data when `EHLS.Nerves.FPGA` starts again.
   """
   def storage_load(names, binary), do: storage_put(names, binary)
@@ -87,7 +87,7 @@ defmodule EHLS.Nerves.IO do
   def storage_put(_names, _binary), do: not_loaded()
 
   @doc """
-  A place of so many bytes, all 0, under these names (`EHLS.Storage.new/2`): `{:ok, place}`, or
+  A place of so many bytes, all 0, under these names: `{:ok, place}`, or
   `{:error, reason}` as `storage_load/2`. `storage_get/3` and `storage_set/3` are the CPU's way to its bytes: they are there as long as a circuit
   or a process has the place. The CPU's caches go by lines of 64 bytes: what it writes must not share one with what a circuit writes at that moment.
   """
@@ -102,7 +102,7 @@ defmodule EHLS.Nerves.IO do
   @doc "A place under these names, in place of what they had: `:ok`, at once where they have it already, or `{:error, reason}` as `storage_new/2`."
   def storage_give(_names, _place), do: not_loaded()
 
-  @doc "Memory from a physical address on under these names, for the circuits only (`EHLS.Nerves.Storage.new/3`): `:ok`, or `{:error, reason}`."
+  @doc "Memory from a physical address on under these names, for the circuits only (`EHLS.Nerves.Memory.at/3`): `:ok`, or `{:error, reason}`."
   def storage_at(_names, _address, _bytes), do: not_loaded()
 
   @doc "So many bytes of a place, from byte `at`."

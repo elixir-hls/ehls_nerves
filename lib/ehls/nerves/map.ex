@@ -5,7 +5,7 @@ defmodule EHLS.Nerves.Map do
   circuit.
 
   `base` and `size` are the window the registers and memories are in (the uio device's), the other addresses offsets in it.
-  `ends` has the registers of each CPU end, `readers` those of what reads data by its name (`EHLS.Storage`), `interrupt` the number of the circuits' interrupt among the SoC's (`nil`: none).
+  `ends` has the registers of each CPU end, `readers` those of what reads and writes memories (`EHLS.Memory`), `interrupt` the number of the circuits' interrupt among the SoC's (`nil`: none).
   """
   @enforce_keys [
     :base,
