@@ -3,7 +3,8 @@ defmodule EHLS.Nerves.Memory do
   Memory that is there already, as an `EHLS.Memory` for circuits: a display's, say, into which a circuit then draws by itself.
 
   ```elixir
-  definstance show(screen :: memory, lines, places) do
+  @spec show(memory, stream(line), stream({u32, u32})) :: :ok
+  definstance show(screen, lines, places) do
     write(screen, places, lines |> map(&pixels/1) |> chunk_every(960))
   end
 
