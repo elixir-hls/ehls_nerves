@@ -128,20 +128,20 @@ defmodule EHLS.Nerves.IO do
   @doc false
   def usb_give_back(_taken), do: not_loaded()
 
-  @doc "`EHLS.pack/2`, in C."
+  @doc "`EHLS.Packing.pack/2`, in C."
   def pack(list, layout), do: pack(list, layout, list, [])
 
   defp pack(rest, layout, list, done) do
     case pack_part(rest, layout) do
       {bin, rest} -> pack(rest, layout, list, [done | bin])
       # what the NIF does not take is EHLS's to do or to refuse
-      :error -> EHLS.pack(list, layout)
+      :error -> EHLS.Packing.pack(list, layout)
       bin when done == [] -> bin
       bin -> :erlang.iolist_to_binary([done | bin])
     end
   end
 
-  @doc "`EHLS.unpack/2`, in C."
+  @doc "`EHLS.Packing.unpack/2`, in C."
   def unpack(binary, layout) when is_binary(binary), do: unpack(binary, byte_size(binary), layout, [])
 
   defp unpack(_binary, 0, _layout, list), do: list
@@ -149,7 +149,7 @@ defmodule EHLS.Nerves.IO do
   defp unpack(binary, left, layout, list) do
     case unpack_part(binary, left, layout, list) do
       {left, list} -> unpack(binary, left, layout, list)
-      :error -> EHLS.unpack(binary, layout)
+      :error -> EHLS.Packing.unpack(binary, layout)
     end
   end
 

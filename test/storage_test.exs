@@ -278,7 +278,7 @@ defmodule EHLS.Nerves.StorageTest do
 
   test "EHLS.Nerves.Memory: a memory at an address, for the circuits only" do
     alias EHLS.Nerves.Memory
-    assert_raise ArgumentError, ~r/only on a board/, fn -> Memory.at(0x200000, 32, 25) end
+    assert_raise ArgumentError, ~r/only on a board/, fn -> Memory.at(0x200000, :u32, 25) end
 
     Module.create(:hw_kernels, quote do
       def runtime, do: EHLS.Nerves.IO
@@ -289,12 +289,12 @@ defmodule EHLS.Nerves.StorageTest do
     try do
       {:ok, _} = place([1], 4)
       # (made and used in an agent)
-      {:ok, screen} = Agent.start_link(fn -> Memory.at(Bitwise.bsl(8, 32) + 0x600000, 32, 25) end)
+      {:ok, screen} = Agent.start_link(fn -> Memory.at(Bitwise.bsl(8, 32) + 0x600000, :u32, 25) end)
       assert Agent.get(screen, fn m -> EHLS.Memory.__with__([{m, [:"Show.show.screen"], true}], fn -> :ok end) end) == :ok
       assert IO.reg_read(@size) == 100
       Agent.get(screen, fn m -> assert_raise ArgumentError, ~r/0x800600000 \(EHLS.Nerves.Memory\) is for circuits only/, fn -> EHLS.Memory.read(m, [{0, 1}]) end end)
-      assert_raise ArgumentError, ~r/0x200400, 32, 25\): the address is no multiple/, fn -> Memory.at(0x200400, 32, 25) end
-      assert_raise ArgumentError, ~r/more than 1 GiB/, fn -> Memory.at(0x200000, 32, 2 ** 40) end
+      assert_raise ArgumentError, ~r/0x200400, :u32, 25\): the address is no multiple/, fn -> Memory.at(0x200400, :u32, 25) end
+      assert_raise ArgumentError, ~r/more than 1 GiB/, fn -> Memory.at(0x200000, :u32, 2 ** 40) end
     after
       :code.purge(:hw_kernels)
       :code.delete(:hw_kernels)
