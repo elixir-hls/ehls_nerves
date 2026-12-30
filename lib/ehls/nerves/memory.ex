@@ -3,11 +3,12 @@ defmodule EHLS.Nerves.Memory do
   Memory that is there already, as an `EHLS.Memory` for circuits: a display's, say, into which a circuit then draws by itself.
 
   ```elixir
-  definstance show(screen :: memory, lines, places) do
+  @spec show(memory, stream(line), stream({u32, u32})) :: :ok
+  definstance show(screen, lines, places) do
     write(screen, places, lines |> map(&pixels/1) |> chunk_every(960))
   end
 
-  {:ok, _} = Agent.start_link(fn -> EHLS.Nerves.Memory.at(address, 32, 1024 * 768) end, name: Screen)
+  {:ok, _} = Agent.start_link(fn -> EHLS.Nerves.Memory.at(address, :u32, 1024 * 768) end, name: Screen)
   Agent.get(Screen, &show(&1, lines, places))    #=> :ok
   ```
 
@@ -27,13 +28,14 @@ defmodule EHLS.Nerves.Memory do
   @most 1_073_741_824
 
   @doc """
-  `count` elements of `layout` (as for `EHLS.pack/2`) from the physical address on, a multiple of #{@page} (2 MiB), at most 1 GiB. The bytes stay as they are.
+  `count` elements of `type` (as for `EHLS.pack/2`) from the physical address on, a multiple of #{@page} (2 MiB), at most 1 GiB. The bytes stay as they are.
 
   A call with it raises where the circuits' port to the memory does not have the address.
   """
-  def at(address, layout, count) when is_integer(address) and address > 0 and is_integer(count) and count > 0 do
+  def at(address, type, count) when is_integer(address) and address > 0 and is_integer(count) and count > 0 do
+    layout = EHLS.Packing.bits!(type)
     bytes = count * EHLS.MemoryPlace.__size__(layout)
-    said = "EHLS.Nerves.Memory.at(0x#{Integer.to_string(address, 16)}, #{inspect(layout)}, #{count})"
+    said = "EHLS.Nerves.Memory.at(0x#{Integer.to_string(address, 16)}, #{inspect(type)}, #{count})"
     if rem(address, @page) != 0, do: raise(ArgumentError, "#{said}: the address is no multiple of 2 MiB (0x200000)")
     if bytes > @most, do: raise(ArgumentError, "#{said}: #{bytes} bytes are more than 1 GiB")
     unless match?({:module, _}, :code.ensure_loaded(:hw_kernels)), do: raise(ArgumentError, "#{said}: only on a board, with a build of circuits")

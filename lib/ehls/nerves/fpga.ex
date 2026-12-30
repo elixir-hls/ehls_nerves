@@ -87,6 +87,8 @@ defmodule EHLS.Nerves.FPGA do
          :ok <- step(:attach, apply(IO, :attach, [String.to_charlist(dev) | Map.attach_args(map)])),
          :ok <- identified(map),
          {:ok, _} <- Events.start_link([]) do
+      # (what calls of the circuits before left for the next)
+      EHLS.__all_anew__()
       {:ok, map}
     end
   end
