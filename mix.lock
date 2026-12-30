@@ -1,3 +1,4 @@
 %{
+  "elixir_hls": {:hex, :elixir_hls, "0.4.0", "7d92608f0394e0701a70c6ca7c914c2e97e17a3fb255e5afdcc00060a8505e2d", [:mix], [{:nx, "~> 0.12 or ~> 1.0", [hex: :nx, repo: "hexpm", optional: true]}], "hexpm", "a57c97dde531dc8c33c4335eec95aaca406291757266af4cfca0a4f8acd40d21"},
   "elixir_make": {:hex, :elixir_make, "0.10.1", "f5a44ab6b48421de1c4fd33c147e22cd2f82fd86e8a9a4d24809d466cad63c5e", [:mix], [], "hexpm", "ce1eaa234bc87f0279718e793fd6f8ad35b4e8ee8d412329e3879eee8d40adba"},
 }

@@ -24,10 +24,10 @@ defmodule EHLSNerves.MixProject do
 
   defp deps do
     [
-      # EHLS.Runtime.write_indices/2 (elixir-hls-dev#264) is not in a release yet; ELIXIR_HLS: a working copy
+      # ELIXIR_HLS: a working copy
       if(path = System.get_env("ELIXIR_HLS"),
         do: {:elixir_hls, path: path},
-        else: {:elixir_hls, git: "https://github.com/elixir-hls/elixir-hls-dev.git", branch: "main"}
+        else: {:elixir_hls, "~> 0.4"}
       ),
       {:elixir_make, "~> 0.9", runtime: false}
     ]
