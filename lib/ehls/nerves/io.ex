@@ -65,6 +65,8 @@ defmodule EHLS.Nerves.IO do
   @doc """
   Gives packed elements to an instance's input: `{name, tag, :sent}` comes once they have been read. `:busy` when the end has
   two transfers already, or when the two would leave a different number of bytes unused in their last words; `:stopped`.
+  On Nerves, a word-aligned refc binary is sent directly when Linux can pin its pages and confirm they are physically contiguous;
+  otherwise the input is copied to the DMA page.
   """
   def end_send(_end, _pipeline, _name, _tag, _input), do: not_loaded()
 
