@@ -37,6 +37,11 @@ them in place, and `/proc/self/pagemap` as root.
 | USB devices' control transfers (`EHLS.Nerves.USB`); their bulk endpoints into circuits by the board's package | yes |
 | `use EHLS, on: :nif` | not yet |
 
+On Nerves, `end_send` can DMA directly from a word-aligned refc binary when Linux can pin its pages and `/proc/self/pagemap`
+confirms that they are physically contiguous. Other inputs use the existing hugepage copy path; outputs are still copied back
+from the DMA page. This avoids the BEAM-to-FPGA copy for eligible inputs, but does not remove the copy made when a socket
+receives data into a BEAM binary.
+
 ## Tests
 
 `mix test` runs on the host: the NIF against a model of the SoC's registers (`c_src/model.h`), several processes at once.

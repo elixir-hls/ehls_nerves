@@ -9,10 +9,11 @@
  * writes it (peek, mem_read, level_start, end_push, pipe_enable) holds it throughout, as the BEAM runs several at once.
  *
  * The CPU ends (end_send, end_request, end_cancel, interrupt): a DMA engine each, which reads or writes a page of 2 MiB
- * of this process, one piece of physical memory whose address the kernel tells. The binaries are copied to and from it:
- * the collector may move them. The page's halves are the transfer in progress and the one after it. The engine does not
- * see the CPU's caches, so they are cleaned before it reads and invalidated after it has written. An end's lock is held
- * for everything done to it, the copy included.
+ * of this process, one piece of physical memory whose address the kernel tells. Outputs are copied from it. An input
+ * refc binary can be read directly when it is word-aligned and Linux can pin and confirm its pages are contiguous;
+ * otherwise it is copied there because the collector may move heap binaries. The page's halves are the transfer in
+ * progress and the one after it. The engine does not see the CPU's caches, so they are cleaned before it reads and
+ * invalidated after it has written. An end's lock is held for everything done to it, the copy included.
  *
  * Data the circuits read by themselves (storage_put, EHLS.Storage) is in pages of its own, whose numbers the readers' tables
  * have. They are given back only once no reader has them in its table, none is reading, and no process has the binary of them.
@@ -92,10 +93,14 @@ typedef struct {
 
 typedef struct {
     bool busy, output;
+    bool direct;
     ErlNifPid owner;
     ERL_NIF_TERM name, tag;    /* atoms: the same in every environment */
     unsigned half;
     uint32_t len;
+    uint64_t physical;
+    int pin;
+    ErlNifEnv *hold_env;
 } Transfer;
 
 typedef struct {
@@ -129,6 +134,7 @@ static ErlNifMutex *end_locks[MAX_ENDS];
 static ErlNifMutex *storage_lock;
 static ErlNifResourceType *irq_type;
 static ErlNifResourceType *data_type;
+static void end_transfers_release(End *end);
 
 /* endpoints given to engines: /dev/ehls_usb's file, -1 once they are given back, and of each the address and where its engine's
  * register `run` is. `usb_lock` for them all, and the list of
@@ -228,6 +234,69 @@ static void cache_clean(uint8_t *p, size_t n) { EACH_LINE("cvac", p, n); }
 static void cache_drop(uint8_t *p, size_t n) { EACH_LINE("civac", p, n); }
 /* what the engine wrote is what the CPU reads: a line the CPU has fetched ahead meanwhile goes */
 static void cache_refetch(uint8_t *p, size_t n) { EACH_LINE("civac", p, n); }
+
+/* The start and end of a BEAM binary need not be cache-line aligned. Clean every line it touches. */
+static void cache_clean_range(uint8_t *p, size_t n)
+{
+    uintptr_t first = (uintptr_t) p & ~(uintptr_t) (LINE - 1);
+    uintptr_t end = ((uintptr_t) p + n + LINE - 1) & ~(uintptr_t) (LINE - 1);
+    if (end > first) {
+        cache_clean((uint8_t *) first, end - first);
+    }
+}
+
+/* Pin an arbitrary user range and get its DMA address only when every base page is physically adjacent. */
+static bool pages_pin_contiguous(uint8_t *at, size_t size, uint64_t *physical, int *pin)
+{
+    long small = sysconf(_SC_PAGESIZE);
+    uintptr_t address = (uintptr_t) at;
+    if (small <= 0 || ((unsigned long) small & ((unsigned long) small - 1)) || !size || size > UINTPTR_MAX - address) {
+        return false;
+    }
+    uintptr_t mask = (uintptr_t) small - 1;
+    uintptr_t first = address & ~mask;
+    uintptr_t last = (address + size - 1) & ~mask;
+    size_t count = (last - first) / (size_t) small + 1;
+    if (count > (SIZE_MAX / sizeof(uint64_t))) {
+        return false;
+    }
+
+    int ring = pages_pin(at, size);
+    if (ring < 0) {
+        return false;
+    }
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    uint64_t *entries = enif_alloc(count * sizeof(*entries));
+    bool ok = fd >= 0 && entries;
+    off_t offset = (off_t) ((uint64_t) (first / (uintptr_t) small) * sizeof(*entries));
+    if (ok) {
+        ok = pread(fd, entries, count * sizeof(*entries), offset) == (ssize_t) (count * sizeof(*entries));
+    }
+    uint64_t base = 0;
+    for (size_t i = 0; i < count && ok; i++) {
+        uint64_t entry = entries[i];
+        uint64_t page = (entry & ((1ull << 55) - 1)) * (uint64_t) small;
+        ok = (entry >> 63) && page;
+        if (i == 0) {
+            base = page;
+        } else {
+            ok = ok && page == base + (uint64_t) i * (uint64_t) small;
+        }
+    }
+    if (entries) {
+        enif_free(entries);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (!ok) {
+        close(ring);
+        return false;
+    }
+    *physical = base + (address - first);
+    *pin = ring;
+    return true;
+}
 
 /* the uio device: a read takes note of the interrupt, a write of 1 lets the next one through */
 static void irq_seen(int fd)
@@ -428,6 +497,7 @@ static void unmap(ErlNifEnv *env)
         readers_off();
     }
     for (unsigned e = 0; e < dev.end_count; e++) {
+        end_transfers_release(&dev.ends[e]);
         end_page_free(&dev.ends[e]);
     }
     if (dev.irq) {
@@ -699,11 +769,65 @@ static ERL_NIF_TERM end_push(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 
 static uint8_t *bytes_of(const End *end, const Transfer *t) { return end->page + t->half * HALF; }
 
+/* Keep a refc binary alive in its own environment while the FPGA reads it. Heap binaries are copied on this
+ * cross-environment copy, so their data pointer differs and they use the end's hugepage instead. */
+static bool direct_input(ERL_NIF_TERM binary, const uint8_t *input, size_t len, Transfer *t)
+{
+#ifdef EHLS_NERVES_MODEL
+    (void) binary;
+    (void) input;
+    (void) len;
+    (void) t;
+    return false;
+#else
+    if (len % 4 || ((uintptr_t) input & 3)) {
+        return false;
+    }
+    ErlNifEnv *hold = enif_alloc_env();
+    if (!hold) {
+        return false;
+    }
+    ERL_NIF_TERM retained = enif_make_copy(hold, binary);
+    ErlNifBinary copy;
+    if (!enif_inspect_binary(hold, retained, &copy) || copy.data != input || copy.size != len) {
+        enif_free_env(hold);
+        return false;
+    }
+    uint64_t physical;
+    int pin;
+    if (!pages_pin_contiguous((uint8_t *) input, len, &physical, &pin)) {
+        enif_free_env(hold);
+        return false;
+    }
+    t->direct = true;
+    t->physical = physical;
+    t->pin = pin;
+    t->hold_env = hold;
+    cache_clean_range((uint8_t *) input, len);
+    return true;
+#endif
+}
+
+static void transfer_release(Transfer *t)
+{
+    if (t->direct) {
+        close(t->pin);
+        enif_free_env(t->hold_env);
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+static void end_transfers_release(End *end)
+{
+    transfer_release(&end->now);
+    transfer_release(&end->next);
+}
+
 /* end->now, from its first word */
 static void engine_start(unsigned e)
 {
     End *end = &dev.ends[e];
-    uint64_t at = end->physical + end->now.half * HALF;
+    uint64_t at = end->now.direct ? end->now.physical : end->physical + end->now.half * HALF;
     bus_write(end->regs.enable, 0);
     bus_write(end->regs.base, (uint32_t) at);
     bus_write(end->regs.base_high, (uint32_t) (at >> 32));
@@ -715,7 +839,7 @@ static void engine_start(unsigned e)
 
 /* A transfer for end argv[0] of instance argv[1], message {argv[2], argv[3], _}: `input` its bytes, or none and `len` of
  * its output. Started, or kept as the next one. */
-static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *input, size_t len)
+static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const uint8_t *input, size_t len, ERL_NIF_TERM input_term)
 {
     unsigned e, p;
     if (!enif_get_uint(env, argv[0], &e) || e >= dev.end_count || !enif_get_uint(env, argv[1], &p) || p > 31
@@ -738,8 +862,10 @@ static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const ui
     } else {
         t.half = end->now.busy ? !end->now.half : 0;
         if (input) {
-            memcpy(bytes_of(end, &t), input, len);
-            cache_clean(bytes_of(end, &t), WHOLE(t.len));
+            if (!direct_input(input_term, input, len, &t)) {
+                memcpy(bytes_of(end, &t), input, len);
+                cache_clean(bytes_of(end, &t), WHOLE(t.len));
+            }
         } else {
             cache_drop(bytes_of(end, &t), WHOLE(t.len));
         }
@@ -757,13 +883,13 @@ static ERL_NIF_TERM transfer(ErlNifEnv *env, const ERL_NIF_TERM argv[], const ui
 static ERL_NIF_TERM end_send(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 {
     ErlNifBinary b;
-    return enif_inspect_binary(env, argv[4], &b) ? transfer(env, argv, b.data, b.size) : enif_make_badarg(env);
+    return enif_inspect_binary(env, argv[4], &b) ? transfer(env, argv, b.data, b.size, argv[4]) : enif_make_badarg(env);
 }
 
 static ERL_NIF_TERM end_request(ErlNifEnv *env, const ERL_NIF_TERM argv[])
 {
     unsigned n;
-    return enif_get_uint(env, argv[4], &n) ? transfer(env, argv, NULL, n) : enif_make_badarg(env);
+    return enif_get_uint(env, argv[4], &n) ? transfer(env, argv, NULL, n, atom(env, "undefined")) : enif_make_badarg(env);
 }
 
 static ERL_NIF_TERM end_cancel(ErlNifEnv *env, const ERL_NIF_TERM argv[])
@@ -776,9 +902,9 @@ static ERL_NIF_TERM end_cancel(ErlNifEnv *env, const ERL_NIF_TERM argv[])
     enif_mutex_lock(end_locks[e]);
     if (end->now.busy) {
         bus_write(end->regs.enable, 0);
-        end->now.busy = end->next.busy = false;
         settle();
     }
+    end_transfers_release(end);
     enif_mutex_unlock(end_locks[e]);
     return atom(env, "ok");
 }
@@ -792,7 +918,7 @@ static void finish(ErlNifEnv *env, unsigned e)
     if (end->now.busy && (bus_read(end->regs.finished) & 1)) {
         Transfer done = end->now;
         end->now = end->next;
-        end->next.busy = false;
+        memset(&end->next, 0, sizeof(end->next));
         if (end->now.busy) {
             engine_start(e);
         } else {
@@ -808,6 +934,7 @@ static void finish(ErlNifEnv *env, unsigned e)
         }
         enif_send(env, &done.owner, to, enif_make_tuple3(to, done.name, done.tag, value));
         enif_free_env(to);
+        transfer_release(&done);
     }
     enif_mutex_unlock(end_locks[e]);
 }
